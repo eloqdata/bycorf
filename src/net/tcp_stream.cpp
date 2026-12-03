@@ -20,6 +20,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -30,6 +31,9 @@
 #include <vector>
 
 #include "bycorf/io/completion.h"
+#if BYCORF_KERNEL_BYPASS
+#include "bycorf/io/dpdk_backend.h"
+#endif
 #include "bycorf/net/socket_ops.h"
 #include "bycorf/net/tcp_connect.h"
 #include "bycorf/net/tls.h"
@@ -494,6 +498,21 @@ bool TcpStream::IsOpen() const noexcept {
   return connection_ != nullptr &&
          connection_->state_ == ConnectionState::kActive &&
          !connection_->closed_ && connection_->file_.fd_ >= 0;
+}
+
+bool TcpStream::IsIdleForReuse() const noexcept {
+  if (!IsOpen() || connection_->recv_paused_ || connection_->recv_armed_ ||
+      connection_->read_inflight_ || connection_->write_inflight_ ||
+      connection_->recv_eof_ || !connection_->last_error_.ok() ||
+      !connection_->received_buffers_.empty() ||
+      (tls_ != connection_->tls_state_ || (tls_ && tls_->HasPendingInput())))
+    return false;
+  const int fd = NativeFd();
+#if BYCORF_KERNEL_BYPASS
+  if (detail::IsDpdkSocket(fd)) return DpdkBackend::IsReceiveIdle(fd);
+#endif
+  pollfd state{.fd = fd, .events = POLLIN | POLLRDHUP, .revents = 0};
+  return ::poll(&state, 1, 0) == 0;
 }
 
 int TcpStream::NativeFd() const noexcept {

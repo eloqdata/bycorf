@@ -197,6 +197,12 @@ struct TlsState::Impl {
 TlsState::TlsState(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 TlsState::~TlsState() = default;
 
+bool TlsState::HasPendingInput() const noexcept {
+  return SSL_has_pending(impl_->ssl_) ||
+         BIO_ctrl_pending(SSL_get_rbio(impl_->ssl_)) != 0 ||
+         SSL_get_shutdown(impl_->ssl_) != 0;
+}
+
 absl::StatusOr<std::vector<std::string>> TlsState::PeerCertificateUriSans()
     const {
   if (!impl_->handshake_complete_) {

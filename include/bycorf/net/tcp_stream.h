@@ -221,6 +221,11 @@ class TcpStream {
 
   bool IsOpen() const noexcept;
   int NativeFd() const noexcept;
+  // Snapshot on the owner worker immediately before starting a new exchange.
+  // True only when the open, idle stream has no queued socket or TLS input.
+  // An armed read may hide an undispatched completion, so configure one-shot
+  // reads before using this check. The peer can still close or send later.
+  bool IsIdleForReuse() const noexcept;
   // Pin Connection storage while session users can suspend after Close().
   // Acquire on the owning worker before the first suspension; destroying the
   // guard releases storage only, without closing or extending the transport.

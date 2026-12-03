@@ -91,6 +91,8 @@ class DpdkBackend {
   // Closes transport immediately. Pending operations retain the handle slot
   // until their completions retire, after which another socket may reuse it.
   static int Close(int handle) noexcept;
+  // Query receive queue and shutdown state of a worker-owned FreeBSD socket.
+  static bool IsReceiveIdle(int handle) noexcept;
   static int PeerName(int handle, sockaddr*, socklen_t*) noexcept;
 
  private:

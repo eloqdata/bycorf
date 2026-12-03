@@ -83,6 +83,13 @@ bycorf::Task<absl::Status> CheckReads(bycorf::Worker& worker) {
   bycorf::TcpStream stream(connection);
   auto storage = stream.BorrowStorage();
   absl::Cleanup close_stream = [&] { (void)stream.Close(); };
+  EXPECT_TRUE(stream.IsIdleForReuse());
+  const auto sent = Send(sockets[1], "x");
+  if (!sent.ok()) co_return sent;
+  EXPECT_FALSE(stream.IsIdleForReuse());
+  char probe = 0;
+  if (::recv(sockets[0], &probe, 1, MSG_DONTWAIT) != 1 || probe != 'x')
+    co_return absl::InternalError("idle check consumed input");
   std::string payload(32 * 1024, '\0');
   for (std::size_t i = 0; i < payload.size(); ++i)
     payload[i] = static_cast<char>(i * 31 + i / 257);
@@ -105,6 +112,7 @@ bycorf::Task<absl::Status> CheckReads(bycorf::Worker& worker) {
     visited = bytes.data() == expected && bytes.size() == 4096 - 7;
   };
   connection->last_error_ = absl::UnavailableError("injected receive error");
+  EXPECT_FALSE(stream.IsIdleForReuse());
   auto visit = co_await plain->VisitSome(consume);
   if (!absl::IsUnavailable(visit.status()) || visited ||
       QueuedBytes(*connection) != 4096 - 7)
