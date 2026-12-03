@@ -118,12 +118,14 @@ void CheckWaitRace(bycorf::Worker& worker) {
   }
   if (scenario == "race-notification") {
     // A peer wake can return the first wait before the RX CQE is ready.
-    // Only the notification callback may consume the injected eventfd count.
+    // Drive the owner's submit/poll cycle for deferred ring work. Only the
+    // notification callback may consume the injected eventfd count.
     pollfd event{notification_fd, POLLIN, 0};
     int ready;
     while ((ready = ::poll(&event, 1, 0)) == 1 && event.revents == POLLIN &&
            std::chrono::steady_clock::now() < limit) {
-      if (!Peer::Kernel(worker).Wait(50)) break;
+      if (!Peer::Kernel(worker).Submit().ok()) break;
+      Peer::Kernel(worker).Poll();
     }
     EXPECT_EQ(ready, 0) << "RX notification was not acknowledged";
   }
