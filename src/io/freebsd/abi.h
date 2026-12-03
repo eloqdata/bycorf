@@ -93,6 +93,7 @@ int bycorf_bsd_send(struct socket* socket, const void* buffer, size_t size,
                     size_t* sent);
 int bycorf_bsd_close(struct socket* socket);
 int bycorf_bsd_peer(struct socket* socket, uint32_t* address, uint16_t* port);
+int bycorf_bsd_receive_idle(struct socket* socket);
 int bycorf_bsd_disconnected(struct socket* socket);
 
 #ifdef __cplusplus

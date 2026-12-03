@@ -88,6 +88,7 @@ class TlsState {
       const std::shared_ptr<TlsContext>& context, bool server,
       std::string_view peer_name);
 
+  bool HasPendingInput() const noexcept;
   Task<absl::Status> Handshake(TcpStream& stream);
   Task<absl::StatusOr<std::size_t>> ReadSome(TcpStream& stream,
                                              std::span<std::byte> buffer);

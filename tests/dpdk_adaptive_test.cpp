@@ -15,6 +15,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <poll.h>
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
 #include <rte_ring.h>
@@ -116,9 +117,17 @@ void CheckWaitRace(bycorf::Worker& worker) {
     EXPECT_EQ(delivered, 1U);
   }
   if (scenario == "race-notification") {
-    std::uint64_t counter;
-    EXPECT_EQ(read(notification_fd, &counter, sizeof(counter)), -1);
-    EXPECT_EQ(errno, EAGAIN);  // The actual notification CQE was dispatched.
+    // A peer wake can return the first wait before the RX CQE is ready.
+    // Drive the owner's submit/poll cycle for deferred ring work. Only the
+    // notification callback may consume the injected eventfd count.
+    pollfd event{notification_fd, POLLIN, 0};
+    int ready;
+    while ((ready = ::poll(&event, 1, 0)) == 1 && event.revents == POLLIN &&
+           std::chrono::steady_clock::now() < limit) {
+      if (!Peer::Kernel(worker).Submit().ok()) break;
+      Peer::Kernel(worker).Poll();
+    }
+    EXPECT_EQ(ready, 0) << "RX notification was not acknowledged";
   }
   if (scenario == "race-deadline") EXPECT_GT(deadlines.load(), 0U);
   if (scenario == "race-queue" || scenario == "race-submit-queue" ||

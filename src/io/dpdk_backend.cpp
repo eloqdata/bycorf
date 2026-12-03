@@ -1226,6 +1226,10 @@ int DpdkBackend::Close(int handle) noexcept {
   }
   return 0;
 }
+bool DpdkBackend::IsReceiveIdle(int handle) noexcept {
+  BsdSocket* so = current_ ? current_->Find(handle) : nullptr;
+  return so && bycorf_bsd_receive_idle(so);
+}
 int DpdkBackend::PeerName(int handle, sockaddr* address,
                           socklen_t* length) noexcept {
   if (!current_ || !address || !length || *length < sizeof(sockaddr_in)) {

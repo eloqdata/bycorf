@@ -175,6 +175,10 @@ int bycorf_bsd_peer(struct socket* so, uint32_t* address, uint16_t* port) {
   }
   return error;
 }
+int bycorf_bsd_receive_idle(struct socket* so) {
+  assert_owner(so);
+  return !bycorf_bsd_disconnected(so) && sbavail(&so->so_rcv) == 0;
+}
 int bycorf_bsd_disconnected(struct socket* so) {
   assert_owner(so);
   return so->so_error || (so->so_rcv.sb_state & SBS_CANTRCVMORE);
