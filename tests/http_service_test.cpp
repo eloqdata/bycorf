@@ -3,14 +3,19 @@
 
 #include "bycorf/net/http_service.h"
 
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <string>
 #include <thread>
 
+#include "absl/cleanup/cleanup.h"
+#include "bycorf/net/server.h"
 #include "bycorf/net/tcp_stream.h"
 #include "runtime_test.h"
 
@@ -28,6 +33,31 @@ std::string Flatten(const HttpResponse& response) {
   for (const auto& part : response.body_parts_)
     result.append(response.Part(part));
   return result;
+}
+
+TEST(TcpServiceStartup, UnixBindFailurePrecedesWorkerLaunch) {
+  char dir[] = "/tmp/bycorf-unix-XXXXXX";
+  ASSERT_NE(::mkdtemp(dir), nullptr);
+  const std::string path = std::string(dir) + "/listener";
+  auto cleanup = absl::MakeCleanup([&] {
+    ::unlink(path.c_str());
+    ::rmdir(dir);
+  });
+  const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::close(fd), 0);
+  HttpService service(12345);
+  service.SetUnixSocket(path);
+  Server server;
+  server.AddService(&service);
+  ServerOptions options;
+  options.thread_count_ = 2;
+  const auto status = server.Start(options);
+  EXPECT_FALSE(status.ok());
+  EXPECT_NE(status.message().find("not a socket"), std::string_view::npos);
+  struct stat info{};
+  ASSERT_EQ(::lstat(path.c_str(), &info), 0);
+  EXPECT_TRUE(S_ISREG(info.st_mode));
 }
 
 TEST(HttpResponse, BorrowedTextSurvivesOwnedScratchGrowthAndMove) {
