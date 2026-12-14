@@ -20,6 +20,8 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/statusor.h"
@@ -48,6 +50,8 @@ class TcpService : public Service {
   }
 
   std::uint16_t port() const noexcept { return port_; }
+  // Configure an additional local stream listener before Prepare().
+  void SetUnixSocket(std::string path) { unix_socket_path_ = std::move(path); }
   void AddTlsEndpoint(std::uint16_t port, std::shared_ptr<TlsContext> context);
 
   void Prepare(unsigned thread_count) override;
@@ -100,6 +104,7 @@ class TcpService : public Service {
   std::vector<Endpoint> endpoints_;
   std::vector<WorkerListeners> listeners_;  // one collection per worker
   unsigned thread_count_ = 0;
+  std::string unix_socket_path_;
   std::vector<unsigned> session_workers_;
   std::atomic<std::uint64_t> next_connection_worker_{0};
   std::atomic<bool> stopping_{false};

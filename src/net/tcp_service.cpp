@@ -152,6 +152,19 @@ Task<absl::Status> TcpService::Run(Worker& worker, ServiceContext ctx) {
       }
     }
   }
+  // A pathname has one listener. AcceptLoop hands sessions to all workers.
+  if (!unix_socket_path_.empty() && worker.id() == session_workers_.front()) {
+    auto listener = std::make_unique<TcpListener>();
+    auto status = listener->BindUnix(&worker, unix_socket_path_, backlog_);
+    if (!status.ok()) {
+      spdlog::error("bind {} failed: {}", unix_socket_path_, status.message());
+      worker.RequestStop();
+      co_return status;
+    }
+    owned.values_.push_back(BoundListener{.listener_ = std::move(listener),
+                                          .tls_ = nullptr,
+                                          .display_ = unix_socket_path_});
+  }
   if (owned.values_.empty()) {
     worker.RequestStop();
     co_return absl::FailedPreconditionError(
