@@ -33,8 +33,7 @@ class Runtime;
 
 namespace detail {
 
-// Runtime-owned state kept outside Worker and WorkerMailbox so enabling
-// foreign ingress does not add bookkeeping to the data-plane event loop.
+// Runtime-owned admission and completion bookkeeping.
 struct ForeignExecutorState {
   CrossCore* cross_core_ = nullptr;
   WorkerId worker_id_ = 0;
@@ -44,6 +43,8 @@ struct ForeignExecutorState {
 
 // Publishes directly to the target's MPSC mailbox. Unlike worker-to-worker
 // posts, this path never reads ThisWorker TLS or touches an SPSC lane.
+void PostForeignCallback(ForeignExecutorState* state,
+                         ForeignInbox::Node* node) noexcept;
 bool PostForeignNotification(ForeignExecutorState* state,
                              RemoteNotification notification) noexcept;
 void CompleteForeignNotification(ForeignExecutorState* state) noexcept;
@@ -67,7 +68,7 @@ class ForeignExecutor {
   // Delivers a move-owned typed callable on the target worker. The callable
   // runs inline while the worker drains control notifications, so it must be
   // noexcept, bounded, and non-blocking. Returns false when the executor is
-  // invalid, the Runtime is stopping, or queue/payload allocation fails.
+  // invalid, the Runtime is stopping, or payload allocation fails.
   template <typename Notification>
     requires std::is_nothrow_invocable_r_v<void, std::decay_t<Notification>&>
   [[nodiscard]] bool Notify(Notification&& notification) const {
@@ -76,21 +77,15 @@ class ForeignExecutor {
     if (!valid() || !state_->accepting_.load(std::memory_order_acquire)) {
       return false;
     }
-    std::unique_ptr<Envelope> owned(new (std::nothrow) Envelope{
-        state_, std::forward<Notification>(notification)});
+    auto* owned =
+        new (std::nothrow) Envelope{{nullptr, &Invoke<Owned>},
+                                    state_,
+                                    std::forward<Notification>(notification)};
     if (owned == nullptr) return false;
 
-    RemoteNotification remote{
-        .context_ = owned.get(),
-        .value_ = 0,
-        .run_fn_ = &Invoke<Owned>,
-    };
     state_->pending_.fetch_add(1, std::memory_order_acq_rel);
-    if (!detail::PostForeignNotification(state_, remote)) {
-      detail::CompleteForeignNotification(state_);
-      return false;
-    }
-    (void)owned.release();
+    // Publishing transfers ownership. The worker may immediately delete it.
+    detail::PostForeignCallback(state_, owned);
     return true;
   }
 
@@ -113,15 +108,15 @@ class ForeignExecutor {
       : state_(state) {}
 
   template <typename Notification>
-  struct OwnedNotification {
+  struct OwnedNotification : detail::ForeignInbox::Node {
     detail::ForeignExecutorState* state_;
     Notification notification_;
   };
 
   template <typename Notification>
-  static void Invoke(void* context, std::uint64_t) noexcept {
+  static void Invoke(detail::ForeignInbox::Node* node) noexcept {
     using Envelope = OwnedNotification<Notification>;
-    std::unique_ptr<Envelope> owned(static_cast<Envelope*>(context));
+    std::unique_ptr<Envelope> owned(static_cast<Envelope*>(node));
     detail::ForeignExecutorState* state = owned->state_;
     owned->notification_();
     owned.reset();

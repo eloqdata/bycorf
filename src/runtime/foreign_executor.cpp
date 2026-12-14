@@ -51,6 +51,41 @@ void WakeForeign(WorkerMailbox& mailbox) noexcept {
 
 namespace detail {
 
+void ForeignInbox::Push(Node* node) noexcept {
+  node->next_ = head_.load(std::memory_order_relaxed);
+  while (!head_.compare_exchange_weak(node->next_, node,
+                                      std::memory_order_release,
+                                      std::memory_order_relaxed)) {
+  }
+}
+
+void ForeignInbox::DrainBatch() noexcept {
+  constexpr unsigned kBatchSize = 64;
+  if (!ready_) {
+    // Acquire the published chain once and restore FIFO order locally.
+    // Finish an older batch before detaching any newer publications.
+    Node* batch = head_.exchange(nullptr, std::memory_order_acquire);
+    while (batch) {
+      Node* node = batch;
+      batch = node->next_;
+      node->next_ = ready_;
+      ready_ = node;
+    }
+  }
+  for (unsigned i = 0; ready_ && i < kBatchSize; ++i) {
+    Node* node = ready_;
+    ready_ = node->next_;
+    node->invoke_(node);  // Destroys the envelope.
+  }
+}
+
+void PostForeignCallback(ForeignExecutorState* state,
+                         ForeignInbox::Node* node) noexcept {
+  WorkerMailbox& mailbox = state->cross_core_->mailbox(state->worker_id_);
+  mailbox.foreign_inbox_.Push(node);
+  WakeForeign(mailbox);
+}
+
 bool PostForeignNotification(ForeignExecutorState* state,
                              RemoteNotification notification) noexcept {
   if (state == nullptr || state->cross_core_ == nullptr ||

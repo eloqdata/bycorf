@@ -165,6 +165,29 @@ TEST_F(WorkerWait, PublicationAfterParkLeavesPersistentWake) {
   EXPECT_EQ(calls, 4U);
 }
 
+TEST_F(WorkerWait, ForeignCallbackWakesAtEachParkBoundary) {
+  detail::ForeignExecutorState state{.cross_core_ = &cc, .worker_id_ = 0};
+  struct Callback : detail::ForeignInbox::Node {
+    unsigned* calls;
+  };
+  Callback callback{};
+  callback.calls = &calls;
+  callback.invoke_ = [](detail::ForeignInbox::Node* node) noexcept {
+    ++*static_cast<Callback*>(node)->calls;
+  };
+  for (auto boundary : {Phase::kRechecked, Phase::kParked, Phase::kWaiting}) {
+    ASSERT_TRUE(WorkerWaitTestPeer::Wait(workers[0], [&](Phase phase) {
+      if (phase == boundary) {
+        std::thread producer(
+            [&] { detail::PostForeignCallback(&state, &callback); });
+        producer.join();
+      }
+    }));
+    EXPECT_TRUE(WorkerWaitTestPeer::Drain(workers[0]));
+  }
+  EXPECT_EQ(calls, 3U);
+}
+
 TEST_F(WorkerWait, StopConsumedDuringRecheckDoesNotSleepAgain) {
   bool waiting = false;
   ASSERT_TRUE(WorkerWaitTestPeer::Wait(workers[0], [&](Phase phase) {

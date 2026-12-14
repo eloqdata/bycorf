@@ -161,8 +161,35 @@ struct alignas(64) ActiveSenderWord {
   std::atomic<std::uint64_t> bits_{0};
 };
 
+namespace detail {
+
+// Intrusive MPSC inbox for move-owned ForeignExecutor::Notify callbacks.
+// Producers only touch head_. The receiving worker owns the detached suffix.
+class ForeignInbox {
+ public:
+  struct Node {
+    Node* next_;
+    void (*invoke_)(Node*) noexcept;
+  };
+
+  void Push(Node* node) noexcept;
+  bool Drain() noexcept {
+    if (!ready_ && !head_.load(std::memory_order_relaxed)) return false;
+    DrainBatch();
+    return true;
+  }
+
+ private:
+  void DrainBatch() noexcept;
+
+  alignas(64) std::atomic<Node*> head_{nullptr};
+  alignas(64) Node* ready_ = nullptr;
+};
+
+}  // namespace detail
+
 // One mailbox per worker, cache-line aligned so neighbours in the contiguous
-// array never false-share their hot fields. Both queues are MPSC: every other
+// array never false-share their hot fields. The queues are MPSC: every other
 // worker may push, only the owning worker drains. ring_fd / wake_fd are how to
 // wake it: MSG_RING to the io_uring ring, eventfd write as the legacy fallback.
 struct alignas(64) WorkerMailbox {
@@ -181,6 +208,7 @@ struct alignas(64) WorkerMailbox {
   int ring_fd_ = -1;
   int wake_fd_ = -1;
   std::atomic<std::uint32_t> wake_seq_{0};
+  detail::ForeignInbox foreign_inbox_;
 };
 
 // All workers' mailboxes — a contiguous, fixed-size array (one indirection per
