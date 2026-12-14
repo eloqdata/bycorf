@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -540,6 +541,42 @@ bycorf::Task<absl::Status> CheckConnectCancellation(bycorf::Worker& worker) {
   filler->Close().IgnoreError();
   listener.Close().IgnoreError();
   co_return absl::OkStatus();
+}
+
+TEST(ForeignExecutor, ConcurrentMoveOnlyCallbacksCompleteInProducerOrder) {
+  bycorf::Runtime runtime;
+  runtime.Start(
+      1,
+      [](unsigned, bycorf::Worker& worker) {
+        const auto status = worker.Init({.recv_buffer_count_ = 64});
+        if (!status.ok()) return 1;
+        worker.Run();
+        worker.Shutdown();
+        worker.DestroyDetachedTasks();
+        return 0;
+      },
+      /*pin_workers=*/false);
+  auto executor = runtime.GetForeignExecutor(0);
+  constexpr unsigned kCount = 512;
+  std::array<unsigned, 8> next{};
+  std::array<std::thread, 8> producers;
+  for (unsigned i = 0; i < producers.size(); ++i) {
+    producers[i] = std::thread([&, i] {
+      for (unsigned j = 0; j < kCount; ++j) {
+        ASSERT_TRUE(executor.Notify(
+            [&, i, seq = std::make_unique<unsigned>(j)]() noexcept {
+              EXPECT_EQ(*seq, next[i]++);
+            }));
+      }
+    });
+  }
+  for (auto& producer : producers) producer.join();
+  executor.WaitUntilIdle();
+  for (auto count : next) EXPECT_EQ(count, kCount);
+  runtime.RequestStop();
+  EXPECT_FALSE(executor.Notify([]() noexcept {}));
+  runtime.WaitUntilStopped();
+  EXPECT_EQ(runtime.exit_code(), 0);
 }
 
 TEST(RuntimeStartup, StopBeforeWorkerInit) { CheckStopDuringStartup(true); }

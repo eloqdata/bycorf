@@ -80,6 +80,14 @@ and descriptors through completion or ring shutdown.
 closes ingress and wakes workers through descriptors that remain alive until
 after their threads have joined.
 
+Each worker has a dedicated MPSC inbox for `ForeignExecutor::Notify`. The
+callback envelope carries its own link. The worker detaches a list, reverses
+it into publication order, and invokes up to 64 callbacks per poll. It finishes
+any remaining callbacks before taking a newer list. Each poll also services
+the cross-worker lanes and overflow queues. `ForeignExecutor::Resume` still
+uses the shared notification queue. Callers should not rely on ordering
+between the two paths.
+
 ## Shutdown and integration
 
 `Server` starts each registered service on its selected global worker IDs;

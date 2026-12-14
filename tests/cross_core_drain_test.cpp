@@ -154,6 +154,37 @@ class Mailboxes {
   std::vector<unsigned> notifications;
 };
 
+TEST(ForeignInbox, KeepsOlderSuffixAheadOfNewPostsAndServicesPeers) {
+  Mailboxes fixture;
+  auto& inbox = fixture.cross_core.mailbox(fixture.receiver).foreign_inbox_;
+  struct Item : detail::ForeignInbox::Node {
+    unsigned id;
+    unsigned* next;
+  };
+  unsigned next = 0;
+  std::array<Item, 66> items{};
+  for (unsigned i = 0; i < items.size(); ++i) {
+    auto& item = items[i];
+    item.id = i;
+    item.next = &next;
+    item.invoke_ = [](detail::ForeignInbox::Node* node) noexcept {
+      auto* item = static_cast<Item*>(node);
+      EXPECT_EQ(item->id, (*item->next)++);
+    };
+    if (i == 65) {
+      fixture.Post(Kind::kNotification, 1, 1);
+      EXPECT_EQ(fixture.Drain(Kind::kNotification), std::vector<unsigned>{1});
+      EXPECT_EQ(next, 64U);
+    }
+    inbox.Push(&item);
+  }
+  EXPECT_TRUE(WorkerCrossCoreTestPeer::Drain(fixture.worker));
+  EXPECT_EQ(next, 65U);
+  EXPECT_TRUE(WorkerCrossCoreTestPeer::Drain(fixture.worker));
+  EXPECT_EQ(next, 66U);
+  EXPECT_FALSE(WorkerCrossCoreTestPeer::Drain(fixture.worker));
+}
+
 class CrossCoreDrain : public testing::TestWithParam<Kind> {};
 
 TEST_P(CrossCoreDrain, RetainsSenderForFourBatchesThenServesWaitingPeer) {
