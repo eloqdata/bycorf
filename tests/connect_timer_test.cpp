@@ -543,6 +543,60 @@ bycorf::Task<absl::Status> CheckConnectCancellation(bycorf::Worker& worker) {
   co_return absl::OkStatus();
 }
 
+TEST(ForeignExecutor, WorkerExitReleasesAcceptedCallbacksWithoutRunningThem) {
+  bycorf::Runtime runtime;
+  std::promise<void> stop;
+  auto exit = stop.get_future();
+  runtime.Start(
+      1,
+      [&](unsigned, bycorf::Worker&) {
+        exit.wait();
+        return 1;
+      },
+      /*pin_workers=*/false);
+  auto executor = runtime.GetForeignExecutor(0);
+  auto resource = std::make_shared<int>(0);
+  std::weak_ptr<int> capture = resource;
+  EXPECT_TRUE(executor.Notify([resource = std::move(resource)]() noexcept {
+    ADD_FAILURE() << "callback ran after worker failure";
+  }));
+  EXPECT_FALSE(capture.expired());
+  stop.set_value();
+  runtime.WaitUntilStopped();
+  EXPECT_TRUE(capture.expired());
+  executor.WaitUntilIdle();
+  EXPECT_EQ(runtime.exit_code(), 1);
+}
+
+TEST(ForeignExecutor, RejectsPublicationThatLosesRaceWithWorkerExit) {
+  bycorf::Runtime runtime;
+  std::promise<void> stop;
+  auto exit = stop.get_future();
+  runtime.Start(
+      1,
+      [&](unsigned, bycorf::Worker&) {
+        exit.wait();
+        return 1;
+      },
+      /*pin_workers=*/false);
+  auto executor = runtime.GetForeignExecutor(0);
+  // The payload moves into its envelope after the admission check but before
+  // publication. Force the worker to finish in that exact window.
+  struct LatePost {
+    bycorf::Runtime& runtime;
+    std::promise<void>& stop;
+    LatePost(bycorf::Runtime& r, std::promise<void>& s) : runtime(r), stop(s) {}
+    LatePost(LatePost&& other) noexcept
+        : runtime(other.runtime), stop(other.stop) {
+      stop.set_value();
+      runtime.WaitUntilStopped();
+    }
+    void operator()() noexcept { ADD_FAILURE(); }
+  };
+  EXPECT_FALSE(executor.Notify(LatePost(runtime, stop)));
+  executor.WaitUntilIdle();
+}
+
 TEST(ForeignExecutor, ConcurrentMoveOnlyCallbacksCompleteInProducerOrder) {
   bycorf::Runtime runtime;
   runtime.Start(

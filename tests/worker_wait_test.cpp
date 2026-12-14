@@ -172,14 +172,16 @@ TEST_F(WorkerWait, ForeignCallbackWakesAtEachParkBoundary) {
   };
   Callback callback{};
   callback.calls = &calls;
-  callback.invoke_ = [](detail::ForeignInbox::Node* node) noexcept {
+  callback.finish_ = [](detail::ForeignInbox::Node* node, bool run) noexcept {
+    EXPECT_TRUE(run);
     ++*static_cast<Callback*>(node)->calls;
   };
   for (auto boundary : {Phase::kRechecked, Phase::kParked, Phase::kWaiting}) {
     ASSERT_TRUE(WorkerWaitTestPeer::Wait(workers[0], [&](Phase phase) {
       if (phase == boundary) {
-        std::thread producer(
-            [&] { detail::PostForeignCallback(&state, &callback); });
+        std::thread producer([&] {
+          EXPECT_TRUE(detail::PostForeignCallback(&state, &callback));
+        });
         producer.join();
       }
     }));

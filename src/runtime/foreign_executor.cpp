@@ -20,6 +20,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <utility>
 
 #include "bycorf/runtime/worker.h"
 
@@ -51,12 +52,29 @@ void WakeForeign(WorkerMailbox& mailbox) noexcept {
 
 namespace detail {
 
-void ForeignInbox::Push(Node* node) noexcept {
+bool ForeignInbox::Push(Node* node) noexcept {
   node->next_ = head_.load(std::memory_order_relaxed);
-  while (!head_.compare_exchange_weak(node->next_, node,
-                                      std::memory_order_release,
-                                      std::memory_order_relaxed)) {
-  }
+  do {
+    if (node->next_ == &closed_) return false;
+  } while (!head_.compare_exchange_weak(
+      node->next_, node, std::memory_order_release, std::memory_order_relaxed));
+  return true;
+}
+
+void ForeignInbox::Close() noexcept {
+  // A producer may have passed the executor's admission check before the
+  // worker stopped. Seal the list before releasing any callback captures.
+  Node* posted = head_.exchange(&closed_, std::memory_order_acquire);
+  if (posted == &closed_) return;
+  auto discard = [](Node* node) {
+    while (node) {
+      Node* next = node->next_;
+      node->finish_(node, false);
+      node = next;
+    }
+  };
+  discard(std::exchange(ready_, nullptr));
+  discard(posted);
 }
 
 void ForeignInbox::DrainBatch() noexcept {
@@ -75,15 +93,16 @@ void ForeignInbox::DrainBatch() noexcept {
   for (unsigned i = 0; ready_ && i < kBatchSize; ++i) {
     Node* node = ready_;
     ready_ = node->next_;
-    node->invoke_(node);  // Destroys the envelope.
+    node->finish_(node, true);  // Destroys the envelope.
   }
 }
 
-void PostForeignCallback(ForeignExecutorState* state,
+bool PostForeignCallback(ForeignExecutorState* state,
                          ForeignInbox::Node* node) noexcept {
   WorkerMailbox& mailbox = state->cross_core_->mailbox(state->worker_id_);
-  mailbox.foreign_inbox_.Push(node);
+  if (!mailbox.foreign_inbox_.Push(node)) return false;
   WakeForeign(mailbox);
+  return true;
 }
 
 bool PostForeignNotification(ForeignExecutorState* state,

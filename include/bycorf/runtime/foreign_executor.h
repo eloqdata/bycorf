@@ -43,7 +43,7 @@ struct ForeignExecutorState {
 
 // Publishes directly to the target's MPSC mailbox. Unlike worker-to-worker
 // posts, this path never reads ThisWorker TLS or touches an SPSC lane.
-void PostForeignCallback(ForeignExecutorState* state,
+bool PostForeignCallback(ForeignExecutorState* state,
                          ForeignInbox::Node* node) noexcept;
 bool PostForeignNotification(ForeignExecutorState* state,
                              RemoteNotification notification) noexcept;
@@ -68,7 +68,9 @@ class ForeignExecutor {
   // Delivers a move-owned typed callable on the target worker. The callable
   // runs inline while the worker drains control notifications, so it must be
   // noexcept, bounded, and non-blocking. Returns false when the executor is
-  // invalid, the Runtime is stopping, or payload allocation fails.
+  // invalid, the Runtime is stopping, or payload allocation fails. If the
+  // worker exits before dispatch, it destroys the accepted callable without
+  // invoking it. Use capture lifetime to handle this cancellation.
   template <typename Notification>
     requires std::is_nothrow_invocable_r_v<void, std::decay_t<Notification>&>
   [[nodiscard]] bool Notify(Notification&& notification) const {
@@ -78,15 +80,16 @@ class ForeignExecutor {
       return false;
     }
     auto* owned =
-        new (std::nothrow) Envelope{{nullptr, &Invoke<Owned>},
+        new (std::nothrow) Envelope{{nullptr, &Finish<Owned>},
                                     state_,
                                     std::forward<Notification>(notification)};
     if (owned == nullptr) return false;
 
     state_->pending_.fetch_add(1, std::memory_order_acq_rel);
     // Publishing transfers ownership. The worker may immediately delete it.
-    detail::PostForeignCallback(state_, owned);
-    return true;
+    if (detail::PostForeignCallback(state_, owned)) return true;
+    Finish<Owned>(owned, false);
+    return false;
   }
 
   // Schedules an existing coroutine on the target worker's normal ready
@@ -97,7 +100,7 @@ class ForeignExecutor {
       std::coroutine_handle<> continuation) const noexcept;
 
   // Waits until every notification accepted before this call has reached the
-  // target worker. Callers must first stop all producers; otherwise a new post
+  // target worker or been discarded on exit. Stop producers first; a new post
   // can race the observed zero. This is intended for adapter teardown before
   // Runtime::RequestStop(), not for normal request synchronization.
   void WaitUntilIdle() const noexcept;
@@ -114,11 +117,11 @@ class ForeignExecutor {
   };
 
   template <typename Notification>
-  static void Invoke(detail::ForeignInbox::Node* node) noexcept {
+  static void Finish(detail::ForeignInbox::Node* node, bool run) noexcept {
     using Envelope = OwnedNotification<Notification>;
     std::unique_ptr<Envelope> owned(static_cast<Envelope*>(node));
     detail::ForeignExecutorState* state = owned->state_;
-    owned->notification_();
+    if (run) owned->notification_();
     owned.reset();
     detail::CompleteForeignNotification(state);
   }
