@@ -167,7 +167,8 @@ TEST(ForeignInbox, KeepsOlderSuffixAheadOfNewPostsAndServicesPeers) {
     auto& item = items[i];
     item.id = i;
     item.next = &next;
-    item.invoke_ = [](detail::ForeignInbox::Node* node) noexcept {
+    item.finish_ = [](detail::ForeignInbox::Node* node, bool run) noexcept {
+      EXPECT_TRUE(run);
       auto* item = static_cast<Item*>(node);
       EXPECT_EQ(item->id, (*item->next)++);
     };
@@ -176,13 +177,42 @@ TEST(ForeignInbox, KeepsOlderSuffixAheadOfNewPostsAndServicesPeers) {
       EXPECT_EQ(fixture.Drain(Kind::kNotification), std::vector<unsigned>{1});
       EXPECT_EQ(next, 64U);
     }
-    inbox.Push(&item);
+    ASSERT_TRUE(inbox.Push(&item));
   }
   EXPECT_TRUE(WorkerCrossCoreTestPeer::Drain(fixture.worker));
   EXPECT_EQ(next, 65U);
   EXPECT_TRUE(WorkerCrossCoreTestPeer::Drain(fixture.worker));
   EXPECT_EQ(next, 66U);
   EXPECT_FALSE(WorkerCrossCoreTestPeer::Drain(fixture.worker));
+}
+
+TEST(ForeignInbox, CloseDiscardsDetachedSuffixAndNewPostsExactlyOnce) {
+  detail::ForeignInbox inbox;
+  struct Item : detail::ForeignInbox::Node {
+    unsigned runs = 0;
+    unsigned drops = 0;
+  };
+  std::array<Item, 67> items{};
+  for (auto& item : items) {
+    item.finish_ = [](detail::ForeignInbox::Node* node, bool run) noexcept {
+      auto* item = static_cast<Item*>(node);
+      if (run)
+        ++item->runs;
+      else
+        ++item->drops;
+    };
+  }
+  for (unsigned i = 0; i < 65; ++i) ASSERT_TRUE(inbox.Push(&items[i]));
+  ASSERT_TRUE(inbox.Drain());
+  ASSERT_TRUE(inbox.Push(&items[65]));
+  inbox.Close();
+  inbox.Close();
+  EXPECT_FALSE(inbox.Push(&items[66]));
+  EXPECT_FALSE(inbox.Drain());
+  for (unsigned i = 0; i < items.size(); ++i) {
+    EXPECT_EQ(items[i].runs, i < 64 ? 1U : 0U);
+    EXPECT_EQ(items[i].drops, i == 64 || i == 65 ? 1U : 0U);
+  }
 }
 
 class CrossCoreDrain : public testing::TestWithParam<Kind> {};

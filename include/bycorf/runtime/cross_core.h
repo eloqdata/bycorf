@@ -169,12 +169,18 @@ class ForeignInbox {
  public:
   struct Node {
     Node* next_;
-    void (*invoke_)(Node*) noexcept;
+    void (*finish_)(Node*, bool run) noexcept;
   };
 
-  void Push(Node* node) noexcept;
+  [[nodiscard]] bool Push(Node* node) noexcept;
+  // Called by the sole consumer after its last poll. Producers racing with
+  // closure either transfer ownership to Close or retain their node.
+  void Close() noexcept;
   bool Drain() noexcept {
-    if (!ready_ && !head_.load(std::memory_order_relaxed)) return false;
+    if (!ready_) {
+      auto* head = head_.load(std::memory_order_relaxed);
+      if (!head || head == &closed_) return false;
+    }
     DrainBatch();
     return true;
   }
@@ -182,6 +188,8 @@ class ForeignInbox {
  private:
   void DrainBatch() noexcept;
 
+  // A real sentinel keeps closure in the same modification order as Push.
+  inline static Node closed_{};
   alignas(64) std::atomic<Node*> head_{nullptr};
   alignas(64) Node* ready_ = nullptr;
 };

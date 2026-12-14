@@ -88,6 +88,12 @@ the cross-worker lanes and overflow queues. `ForeignExecutor::Resume` still
 uses the shared notification queue. Callers should not rely on ordering
 between the two paths.
 
+After its final poll the worker seals the inbox and discards both the detached
+suffix and newly posted callbacks before reporting completion. Discarding a
+callback releases its captures without running application code in the stopped
+event loop. A producer that loses the publication race retains responsibility
+for destruction and receives a rejection.
+
 ## Shutdown and integration
 
 `Server` starts each registered service on its selected global worker IDs;
