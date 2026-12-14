@@ -120,6 +120,10 @@ class TcpListener {
   absl::Status Close() noexcept;
 
  private:
+  friend class TcpService;
+  // Bind during service preparation; the accepting worker attaches before use.
+  absl::Status BindUnixPath(std::string_view path, int backlog,
+                            std::uint32_t mode);
   friend class ListenerAcceptState;
   friend class AcceptUnregisteredAwaitable;
 

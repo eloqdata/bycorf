@@ -104,6 +104,13 @@ class TcpService : public Service {
   std::vector<Endpoint> endpoints_;
   std::vector<WorkerListeners> listeners_;  // one collection per worker
   unsigned thread_count_ = 0;
+  struct ClosePreparedListener {
+    void operator()(TcpListener* listener) const noexcept {
+      listener->Close().IgnoreError();
+      delete listener;
+    }
+  };
+  std::unique_ptr<TcpListener, ClosePreparedListener> prepared_unix_listener_;
   std::string unix_socket_path_;
   std::vector<unsigned> session_workers_;
   std::atomic<std::uint64_t> next_connection_worker_{0};

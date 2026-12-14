@@ -417,6 +417,13 @@ absl::Status TcpListener::BindUnix(Worker* worker, std::string_view path,
   if (worker == nullptr) {
     return absl::InvalidArgumentError("worker must not be null");
   }
+  auto status = BindUnixPath(path, backlog, mode);
+  if (status.ok()) worker_ = worker;
+  return status;
+}
+
+absl::Status TcpListener::BindUnixPath(std::string_view path, int backlog,
+                                       std::uint32_t mode) {
   sockaddr_un address{};
   if (path.empty() || path.size() >= sizeof(address.sun_path)) {
     return absl::InvalidArgumentError("Unix socket path is empty or too long");
@@ -499,7 +506,6 @@ absl::Status TcpListener::BindUnix(Worker* worker, std::string_view path,
     return status;
   }
 
-  worker_ = worker;
   fd_ = fd;
   unix_path_ = std::string(path);
   unix_device_ = static_cast<std::uint64_t>(bound.st_dev);
