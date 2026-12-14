@@ -163,9 +163,8 @@ Task<absl::Status> TcpService::Run(Worker& worker, ServiceContext ctx) {
   }
   // A pathname has one listener. AcceptLoop hands sessions to all workers.
   if (worker.id() == session_workers_.front() && prepared_unix_listener_) {
-    owned.values_.push_back(BoundListener{.listener_ = nullptr,
-                                          .tls_ = nullptr,
-                                          .display_ = unix_socket_path_});
+    owned.values_.push_back(BoundListener{
+        .listener_ = nullptr, .tls_ = nullptr, .display_ = unix_socket_path_});
     prepared_unix_listener_->worker_ = &worker;
     owned.values_.back().listener_.reset(prepared_unix_listener_.release());
   }
