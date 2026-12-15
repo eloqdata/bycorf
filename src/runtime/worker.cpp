@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "absl/base/internal/cycleclock.h"
+#include "absl/cleanup/cleanup.h"
 #include "bycorf/net/connection_stats.h"
 #include "bycorf/net/socket_ops.h"
 #include "bycorf/runtime/cycle_clock.h"
@@ -254,58 +255,42 @@ void Worker::Shutdown() {
 }
 
 void Worker::Spawn(Task<absl::Status> task) {
-  task.SetCompletionCallback(
-      this, [](void* context, std::coroutine_handle<> completed) noexcept {
-        static_cast<Worker*>(context)->Enqueue(completed, true);
-      });
-  auto handle = std::move(task).ReleaseHandle();
-  if (handle) {
-    ForgetScheduling(handle);
-    if (stop_requested_.load(std::memory_order_acquire) ||
-        stopping_.load(std::memory_order_acquire)) {
-      handle.destroy();
-      return;
-    }
-    RegisterDetached(handle);
-    Enqueue(handle);
-  }
+  SpawnDetached(std::move(task), TaskClass::kForeground);
 }
 
 void Worker::SpawnRoot(Task<absl::Status> task) {
-  task.SetCompletionCallback(
-      this, [](void* context, std::coroutine_handle<> completed) noexcept {
-        static_cast<Worker*>(context)->Enqueue(completed, true);
-      });
-  auto handle = std::move(task).ReleaseHandle();
-  if (!handle) {
-    return;
-  }
-  if (stop_requested_.load(std::memory_order_acquire) ||
-      stopping_.load(std::memory_order_acquire)) {
-    handle.destroy();
-    return;
-  }
-  RegisterDetached(handle);
-  Enqueue(handle);
+  SpawnDetached(std::move(task), TaskClass::kForeground);
 }
 
 void Worker::SpawnBackground(Task<absl::Status> task) {
+  SpawnDetached(std::move(task), TaskClass::kBackground);
+}
+
+void Worker::SpawnDetached(Task<absl::Status> task, TaskClass task_class) {
   task.SetCompletionCallback(
       this, [](void* context, std::coroutine_handle<> completed) noexcept {
         static_cast<Worker*>(context)->Enqueue(completed, true);
       });
   auto handle = std::move(task).ReleaseHandle();
-  if (!handle) {
-    return;
-  }
-  if (stop_requested_.load(std::memory_order_acquire) ||
-      stopping_.load(std::memory_order_acquire)) {
+  if (!handle) return;
+
+  // Registration and ready-queue growth can both throw. Own the frame
+  // until the queue accepts it and undo only completed registrations.
+  auto rollback = absl::MakeCleanup([&] {
+    ForgetDetached(handle);
+    ForgetScheduling(handle);
     handle.destroy();
+  });
+  if (stop_requested_.load(std::memory_order_acquire) ||
+      stopping_.load(std::memory_order_acquire))
     return;
-  }
-  RegisterBackground(handle);
+  if (task_class == TaskClass::kBackground)
+    RegisterBackground(handle);
+  else
+    ForgetScheduling(handle);
   RegisterDetached(handle);
   Enqueue(handle);
+  std::move(rollback).Cancel();
 }
 
 void SpawnOnCurrentWorker(Task<absl::Status> task) {
@@ -490,9 +475,10 @@ SpawnPromise& PromiseOf(void* address) noexcept {
 }  // namespace
 
 void Worker::RegisterDetached(std::coroutine_handle<> handle) {
-  PromiseOf(handle.address()).detached_index_ =
-      static_cast<std::uint32_t>(detached_tasks_.size());
+  // Keep kNotDetached if the vector cannot grow.
   detached_tasks_.push_back(handle.address());
+  PromiseOf(handle.address()).detached_index_ =
+      static_cast<std::uint32_t>(detached_tasks_.size() - 1);
 }
 
 void Worker::ForgetDetached(std::coroutine_handle<> handle) noexcept {

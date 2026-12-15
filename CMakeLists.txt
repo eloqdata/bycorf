@@ -375,6 +375,7 @@ target_compile_features(bycorf PUBLIC cxx_std_23)
 target_link_libraries(bycorf PUBLIC
   bycorf_liburing
   absl::base
+  absl::cleanup
   absl::flat_hash_map
   absl::status
   absl::statusor
@@ -490,6 +491,16 @@ if (BYCORF_BUILD_TESTS)
     tests/backend_selection_test.cpp)
   target_link_libraries(bycorf_unit_tests PRIVATE bycorf::core GTest::gtest_main)
   bycorf_discover_tests(bycorf_unit_tests 30 "runtime;unit")
+
+  # Inject failures only in this binary. Linker wrapping cannot intercept
+  # allocation calls inside a prelinked shared library.
+  if (NOT BUILD_SHARED_LIBS AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    add_executable(bycorf_spawn_tests tests/worker_spawn_test.cpp)
+    target_link_libraries(bycorf_spawn_tests PRIVATE bycorf::core GTest::gtest_main)
+    target_link_options(bycorf_spawn_tests PRIVATE
+      "LINKER:--wrap=_Znwm" "LINKER:--wrap=_Znam")
+    bycorf_discover_tests(bycorf_spawn_tests 30 "runtime;unit")
+  endif()
 
   if (BYCORF_ENABLE_RDMA)
     add_executable(bycorf_rdma_memory_tests tests/rdma_memory_test.cpp)

@@ -45,7 +45,10 @@ stack bounds rely on compiler tail transfers. The CMake target publishes
 that compiles Task coroutine bodies. The bounded-stack regression exercises
 the selected toolchain and build configuration. Awaited child frames remain
 owned by the awaiting `Task` object, including when shutdown destroys a
-suspended root and its child chain.
+suspended root and its child chain. A worker takes ownership of a detached
+frame through registration and initial enqueue. Failure during either step
+removes any partial registration and destroys the frame before the exception
+propagates.
 
 ## Sleep and wakeups
 
