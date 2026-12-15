@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <memory>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -89,6 +90,53 @@ class ForeignExecutor {
     // Publishing transfers ownership. The worker may immediately delete it.
     if (detail::PostForeignCallback(state_, owned)) return true;
     Finish<Owned>(owned, false);
+    return false;
+  }
+
+  // Stable, caller-owned storage for one outstanding notification.
+  // A successful post grants exclusive use until the callback starts or
+  // cancellation destroys its captures. After rejection the slot is free.
+  template <class Fn>
+  class NotificationSlot : private detail::ForeignInbox::Node {
+   public:
+    NotificationSlot() : detail::ForeignInbox::Node{nullptr, &FinishSlot} {}
+    NotificationSlot(const NotificationSlot&) = delete;
+    NotificationSlot& operator=(const NotificationSlot&) = delete;
+
+   private:
+    friend class ForeignExecutor;
+    static void FinishSlot(detail::ForeignInbox::Node* node,
+                           bool run) noexcept {
+      auto* slot = static_cast<NotificationSlot*>(node);
+      auto* state = slot->state_;
+      {
+        // The callback or its destructor can release or reuse the slot.
+        // Move all state off it before either can publish a result.
+        auto fn = std::move(*slot->fn_);
+        slot->fn_.reset();
+        if (run) fn();
+      }
+      detail::CompleteForeignNotification(state);
+    }
+
+    detail::ForeignExecutorState* state_ = nullptr;
+    std::optional<Fn> fn_;
+  };
+
+  // Same dispatch contract as Notify, without allocating an envelope.
+  // The producer must synchronize reuse of the slot. On worker exit the
+  // moved callback is destroyed without invocation, as for Notify.
+  template <class Fn>
+    requires std::is_nothrow_invocable_r_v<void, Fn&> &&
+             std::is_nothrow_move_constructible_v<Fn>
+  [[nodiscard]] bool NotifyInPlace(NotificationSlot<Fn>& slot, Fn&& fn) const {
+    if (!valid() || !state_->accepting_.load(std::memory_order_acquire))
+      return false;
+    slot.state_ = state_;
+    slot.fn_.emplace(std::move(fn));
+    state_->pending_.fetch_add(1, std::memory_order_acq_rel);
+    if (detail::PostForeignCallback(state_, &slot)) return true;
+    NotificationSlot<Fn>::FinishSlot(&slot, false);
     return false;
   }
 
