@@ -543,6 +543,67 @@ bycorf::Task<absl::Status> CheckConnectCancellation(bycorf::Worker& worker) {
   co_return absl::OkStatus();
 }
 
+TEST(ForeignExecutor, InPlaceSlotCanBeReusedFromCallback) {
+  bycorf::Runtime runtime;
+  runtime.Start(
+      1,
+      [](unsigned, bycorf::Worker& worker) {
+        if (!worker.Init({.recv_buffer_count_ = 64}).ok()) return 1;
+        worker.Run();
+        worker.Shutdown();
+        worker.DestroyDetachedTasks();
+        return 0;
+      },
+      /*pin_workers=*/false);
+  auto executor = runtime.GetForeignExecutor(0);
+  struct Callback {
+    bycorf::ForeignExecutor executor;
+    bycorf::ForeignExecutor::NotificationSlot<Callback>* slot;
+    std::unique_ptr<unsigned> remaining;
+    std::atomic<unsigned>& calls;
+    void operator()() noexcept {
+      ++calls;
+      if (--*remaining)
+        EXPECT_TRUE(executor.NotifyInPlace(*slot, std::move(*this)));
+    }
+  };
+  bycorf::ForeignExecutor::NotificationSlot<Callback> slot;
+  std::atomic<unsigned> calls{0};
+  EXPECT_TRUE(executor.NotifyInPlace(
+      slot, Callback{executor, &slot, std::make_unique<unsigned>(256), calls}));
+  executor.WaitUntilIdle();
+  EXPECT_EQ(calls.load(), 256u);
+  runtime.RequestStop();
+  runtime.WaitUntilStopped();
+  EXPECT_FALSE(executor.NotifyInPlace(
+      slot, Callback{executor, &slot, std::make_unique<unsigned>(1), calls}));
+  EXPECT_EQ(calls.load(), 256u);
+}
+
+TEST(ForeignExecutor, InPlaceExitDestroysUnconsumedNotification) {
+  bycorf::Runtime runtime;
+  std::promise<void> stop;
+  auto exit = stop.get_future();
+  runtime.Start(
+      1,
+      [&](unsigned, bycorf::Worker&) {
+        exit.wait();
+        return 1;
+      },
+      /*pin_workers=*/false);
+  auto executor = runtime.GetForeignExecutor(0);
+  auto value = std::make_shared<int>(0);
+  std::weak_ptr<int> weak = value;
+  auto fn = [resource = std::move(value)]() noexcept { ADD_FAILURE(); };
+  bycorf::ForeignExecutor::NotificationSlot<decltype(fn)> slot;
+  EXPECT_TRUE(executor.NotifyInPlace(slot, std::move(fn)));
+  EXPECT_FALSE(weak.expired());
+  stop.set_value();
+  runtime.WaitUntilStopped();
+  executor.WaitUntilIdle();
+  EXPECT_TRUE(weak.expired());
+}
+
 TEST(ForeignExecutor, WorkerExitReleasesAcceptedCallbacksWithoutRunningThem) {
   bycorf::Runtime runtime;
   std::promise<void> stop;
