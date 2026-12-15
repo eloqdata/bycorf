@@ -370,7 +370,8 @@ class Worker : private IoUringBackend,
 
   // Schedule a fire-and-forget session coroutine on this worker (e.g. a
   // service's accept loop or a per-connection session). The frame is destroyed
-  // on completion.
+  // on completion. If registration or enqueue throws, the worker removes
+  // any partial registration and destroys the frame before propagating.
   void Spawn(Task<absl::Status> task);
   // Spawn a long-lived root (service loop). Tracked so the worker can destroy
   // its frame at shutdown if it never completes (e.g. suspended in accept).
@@ -420,6 +421,7 @@ class Worker : private IoUringBackend,
   std::size_t DrainBackgroundUntil(std::int64_t deadline_cycles);
   void RunRemoteWork(RemoteWork* work);
   void ResumeReady(ReadyTask ready, TaskClass task_class);
+  void SpawnDetached(Task<absl::Status> task, TaskClass task_class);
   void MergeDeferred();
   bool ShouldRunBackground() const noexcept;
   void MaybeResetRuntimeWindow() noexcept;
