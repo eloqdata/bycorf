@@ -100,7 +100,8 @@ void ForeignInbox::DrainBatch() noexcept {
 bool PostForeignCallback(ForeignExecutorState* state,
                          ForeignInbox::Node* node) noexcept {
   WorkerMailbox& mailbox = state->cross_core_->mailbox(state->worker_id_);
-  if (!mailbox.foreign_inbox_.Push(node)) return false;
+  if (!state->cross_core_->foreign_inbox(state->worker_id_).Push(node))
+    return false;
   WakeForeign(mailbox);
   return true;
 }

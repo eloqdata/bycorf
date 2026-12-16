@@ -218,7 +218,6 @@ struct alignas(64) WorkerMailbox {
   // Producers update the wake sequence on every wake batch. Keep those
   // writes off the cache line the receiver polls for overflow.
   alignas(64) std::atomic<std::uint32_t> wake_seq_{0};
-  detail::ForeignInbox foreign_inbox_;
 };
 
 // All workers' mailboxes — a contiguous, fixed-size array (one indirection per
@@ -231,6 +230,7 @@ class CrossCore {
       : size_(n),
         active_sender_word_count_((n + 63U) / 64U),
         mailboxes_(std::make_unique<WorkerMailbox[]>(n)),
+        foreign_inboxes_(std::make_unique<detail::ForeignInbox[]>(n)),
         lanes_(
             std::make_unique<CrossCoreLane[]>(static_cast<std::size_t>(n) * n)),
         active_senders_(std::make_unique<ActiveSenderWord[]>(
@@ -241,6 +241,9 @@ class CrossCore {
     return active_sender_word_count_;
   }
   WorkerMailbox& mailbox(unsigned i) noexcept { return mailboxes_[i]; }
+  detail::ForeignInbox& foreign_inbox(unsigned i) noexcept {
+    return foreign_inboxes_[i];
+  }
   CrossCoreLane& lane(unsigned receiver, unsigned sender) noexcept {
     return lanes_[static_cast<std::size_t>(receiver) * size_ + sender];
   }
@@ -270,6 +273,8 @@ class CrossCore {
   unsigned size_ = 0;
   unsigned active_sender_word_count_ = 0;
   std::unique_ptr<WorkerMailbox[]> mailboxes_;
+  // Same lifetime and worker indices as mailboxes_, with independent storage.
+  std::unique_ptr<detail::ForeignInbox[]> foreign_inboxes_;
   std::unique_ptr<CrossCoreLane[]> lanes_;
   std::unique_ptr<ActiveSenderWord[]> active_senders_;
 };
