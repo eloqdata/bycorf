@@ -215,7 +215,9 @@ struct alignas(64) WorkerMailbox {
   std::atomic<bool> overflow_pending_{false};
   int ring_fd_ = -1;
   int wake_fd_ = -1;
-  std::atomic<std::uint32_t> wake_seq_{0};
+  // Producers update the wake sequence on every wake batch. Keep those
+  // writes off the cache line the receiver polls for overflow.
+  alignas(64) std::atomic<std::uint32_t> wake_seq_{0};
   detail::ForeignInbox foreign_inbox_;
 };
 
