@@ -187,7 +187,7 @@ class Runtime::Impl {
 
           // No further polls can run on this worker. Release unconsumed
           // Notify captures before publishing runtime completion.
-          cross_core_.mailbox(i).foreign_inbox_.Close();
+          cross_core_.foreign_inbox(i).Close();
           if (active_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             const std::uint64_t ready = 1;
             const ssize_t result = write(completion_fd_, &ready, sizeof(ready));

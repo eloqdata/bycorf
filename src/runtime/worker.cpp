@@ -1008,7 +1008,7 @@ template <bool WithOverflow>
 bool Worker::DrainCrossCore() {
   WorkerMailbox& mb = cross_core_->mailbox(id_);
   // Always service the other queues, even with a continuous foreign backlog.
-  const bool foreign = mb.foreign_inbox_.Drain();
+  const bool foreign = cross_core_->foreign_inbox(id_).Drain();
   // A concurrently published overflow can wait for the next poll. The existing
   // wake-sequence recheck before parking still prevents a lost wakeup.
   if (mb.overflow_pending_.load(std::memory_order_relaxed)) [[unlikely]] {

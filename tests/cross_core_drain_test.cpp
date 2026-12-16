@@ -156,7 +156,7 @@ class Mailboxes {
 
 TEST(ForeignInbox, KeepsOlderSuffixAheadOfNewPostsAndServicesPeers) {
   Mailboxes fixture;
-  auto& inbox = fixture.cross_core.mailbox(fixture.receiver).foreign_inbox_;
+  auto& inbox = fixture.cross_core.foreign_inbox(fixture.receiver);
   struct Item : detail::ForeignInbox::Node {
     unsigned id;
     unsigned* next;
