@@ -48,6 +48,9 @@ struct ServerOptions {
   unsigned background_warrant_percent_ = 10;
   unsigned spdk_max_completions_per_poll_ = 0;
   unsigned spdk_foreground_pre_poll_us_ = 0;
+  // Keep running full event-loop rounds when idle. This takes precedence over
+  // busy_poll_us_ and can consume a dedicated CPU per worker.
+  bool busy_loop_ = false;
 };
 
 // Hosts one or more Services on a pool of independently scheduled workers. The

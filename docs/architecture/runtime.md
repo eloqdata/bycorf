@@ -52,6 +52,10 @@ propagates.
 
 ## Sleep and wakeups
 
+With `busy_loop_` enabled, an idle worker starts another scheduler round
+without preparing to sleep. Each round returns to the stop check. This mode
+takes precedence over the bounded `busy_poll_us_` interval.
+
 The worker alone decides when its thread can block. It prepares source
 notifications, rechecks I/O, mailbox and scheduler work, completes the mailbox
 wake-sequence handshake, and submits operations and peer wakes. After a final
