@@ -63,6 +63,9 @@ struct WorkerOptions {
   // Run a small foreground slice after cross-core/network polling but before
   // polling SPDK. Zero preserves the original ordering.
   unsigned spdk_foreground_pre_poll_us_ = 0;
+  // Keep running full event-loop rounds when idle. This takes precedence over
+  // busy_poll_us_ and can consume a dedicated CPU per worker.
+  bool busy_loop_ = false;
 };
 
 // The per-core scheduler: ready queue, connection table, cross-core mailbox and

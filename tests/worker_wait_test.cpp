@@ -23,7 +23,7 @@ class WorkerWait : public testing::Test {
       ASSERT_GE(cc.mailbox(id).wake_fd_, 0);
       workers[id].BindCrossCore(id, &cc);
       SetThisWorker(id, &cc, &workers[id]);
-      const auto status = workers[id].Init({.recv_buffer_count_ = 0});
+      const auto status = workers[id].Init(options);
       ASSERT_TRUE(status.ok()) << status;
       WorkerWaitTestPeer::Flush(workers[id]);
     }
@@ -61,10 +61,29 @@ class WorkerWait : public testing::Test {
     });
     producer.join();
   }
+  WorkerOptions options{.recv_buffer_count_ = 0};
   CrossCore cc{2};
   Worker workers[2];
   unsigned calls = 0;
 };
+
+class BusyLoopWorker : public WorkerWait {
+ protected:
+  void SetUp() override {
+    options.busy_loop_ = true;
+    WorkerWait::SetUp();
+  }
+};
+
+TEST_F(BusyLoopWorker, IdleRoundsReturnAndShutdownDrainsCanFinish) {
+  auto& worker = workers[0];
+  ASSERT_FALSE(worker.RunOnce(false));
+  ASSERT_TRUE(worker.RunOnce(true));
+  PostForeign();
+  ASSERT_TRUE(worker.RunOnce(true));
+  EXPECT_EQ(calls, 1U);
+  EXPECT_FALSE(worker.RunOnce(false));
+}
 
 TEST_F(WorkerWait, BusyPollAdvancesSharedRing) {
   struct Completion : IoCompletion {

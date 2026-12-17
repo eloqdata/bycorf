@@ -117,6 +117,7 @@ int Server::RunWorker(unsigned index, Worker& worker) {
   worker_options.recv_buffer_count_ = options_.recv_buffer_count_;
   worker_options.ring_entries_ = options_.ring_entries_;
   worker_options.busy_poll_us_ = options_.busy_poll_us_;
+  worker_options.busy_loop_ = options_.busy_loop_;
   worker_options.foreground_budget_us_ = options_.foreground_budget_us_;
   worker_options.background_budget_us_ = options_.background_budget_us_;
   worker_options.background_warrant_percent_ =

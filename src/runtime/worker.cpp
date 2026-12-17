@@ -1243,8 +1243,10 @@ bool Worker::RunOnce(bool wait_for_completion) {
   if (!wait_for_completion) {
     return did_work;  // shutdown drain: stop once no progress is left
   }
-  if (did_work) {
-    return true;  // had work; loop again without parking
+  // Continuous polling returns to Run() even when idle so it still observes
+  // stop requests. Shutdown drains above must report actual progress.
+  if (did_work || options_.busy_loop_) {
+    return true;
   }
 
   if (BusyPoll()) {
