@@ -93,6 +93,7 @@ struct Qpair {
 std::vector<Qpair*> qpairs;
 unsigned environment_calls = 0;
 bool volatile_write_cache = true;
+bool fail_qpair_allocation = false;
 
 Qpair& Queue(spdk_nvme_qpair* qpair) {
   auto* queue = reinterpret_cast<Qpair*>(qpair);
@@ -159,6 +160,7 @@ const spdk_nvme_ctrlr_data* __wrap_spdk_nvme_ctrlr_get_data(spdk_nvme_ctrlr*) {
 }
 spdk_nvme_qpair* __wrap_spdk_nvme_ctrlr_alloc_io_qpair(
     spdk_nvme_ctrlr* ctrlr, const spdk_nvme_io_qpair_opts*, size_t) {
+  if (fail_qpair_allocation) return nullptr;
   auto* queue = new Qpair{.controller = reinterpret_cast<Controller*>(ctrlr)};
   qpairs.push_back(queue);
   return reinterpret_cast<spdk_nvme_qpair*>(queue);
@@ -837,6 +839,30 @@ TEST_P(SpdkSectorArithmeticDeathTest, Sync) {
 
 INSTANTIATE_TEST_SUITE_P(SectorSizes, SpdkSectorArithmeticDeathTest,
                          testing::Values(1, 512, 4096));
+
+TEST(SpdkBackpressureDeathTest, ReprobeAfterWorkerShutdown) {
+  ASSERT_EXIT(
+      {
+        RunCase([](bycorf::Worker&, std::span<std::byte>) {});
+        std::byte buffer[512]{};
+        CHECK(absl::IsFailedPrecondition(
+            bycorf::spdk::sync::ReadDma(paths[0], buffer, 0)));
+        fail_qpair_allocation = true;
+        CHECK(absl::IsResourceExhausted(
+            bycorf::ProbeSpdkStorage(paths[0]).status()));
+        fail_qpair_allocation = false;
+        CHECK(bycorf::ProbeSpdkStorage(paths[0]).ok());
+        CHECK(bycorf::ProbeSpdkStorage(paths[1]).ok());
+        CHECK(environment_calls == 1 && qpairs.size() == 1);
+        qpairs[0]->completion_tokens = 2;
+        CHECK(bycorf::spdk::sync::ReadDma(paths[0], buffer, 0).ok());
+        CHECK(bycorf::spdk::sync::WriteDma(paths[1], buffer, 0, false).ok());
+        bycorf::ReleaseSpdkStorageMetadataQpairs();
+        CHECK(qpairs.empty());
+        std::exit(0);
+      },
+      testing::ExitedWithCode(0), "");
+}
 
 TEST(SpdkBackpressureDeathTest, InvalidSectorSize) {
   ASSERT_EXIT(

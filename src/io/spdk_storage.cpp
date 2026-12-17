@@ -156,6 +156,19 @@ void AttachCallback(void* context, const spdk_nvme_transport_id* trid,
   }
 }
 
+// The controller is either unpublished or protected by sync_mutex_.
+absl::Status EnsureMetadataQpair(SpdkController& controller) {
+  if (controller.sync_qpair_ == nullptr) {
+    controller.sync_qpair_ =
+        spdk_nvme_ctrlr_alloc_io_qpair(controller.ctrlr_, nullptr, 0);
+    if (controller.sync_qpair_ == nullptr) {
+      return absl::ResourceExhaustedError(
+          "SPDK failed to allocate metadata I/O qpair");
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<SpdkDevice*> GetDevice(std::string_view path) {
   FreezeIoBackends();
   if (!SpdkStorageEnabled())
@@ -196,12 +209,8 @@ absl::StatusOr<SpdkDevice*> GetDevice(std::string_view path) {
     attached->traddr_ = parsed->traddr_;
     attached->ctrlr_ = context.ctrlr_;
     attached->io_queue_count_ = context.io_queue_count_;
-    attached->sync_qpair_ =
-        spdk_nvme_ctrlr_alloc_io_qpair(attached->ctrlr_, nullptr, 0);
-    if (attached->sync_qpair_ == nullptr) {
-      return absl::Status(absl::StatusCode::kResourceExhausted,
-                          "SPDK failed to allocate metadata I/O qpair");
-    }
+    auto status = EnsureMetadataQpair(*attached);
+    if (!status.ok()) return status;
     controller = attached.get();
     g_spdk_controllers.emplace(parsed->traddr_, std::move(attached));
   }
@@ -314,6 +323,13 @@ absl::StatusOr<SpdkStorageDeviceInfo> ProbeSpdkStorage(std::string_view path) {
   if (!device.ok()) {
     return device.status();
   }
+  // Discovery survives a runtime restart, but the previous startup handed
+  // its queue budget to workers. Only an explicit probe starts a new phase.
+  // Worker opens also use GetDevice and must never recreate this queue.
+  auto& controller = *(*device)->controller_;
+  std::lock_guard<std::mutex> lock(controller.sync_mutex_);
+  auto status = EnsureMetadataQpair(controller);
+  if (!status.ok()) return status;
   return SpdkStorageDeviceInfo{
       .io_alignment_ = (*device)->sector_size_,
       .size_bytes_ = (*device)->size_bytes_,

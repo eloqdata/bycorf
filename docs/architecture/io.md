@@ -98,8 +98,9 @@ supply existing DMA buffers for direct reads and writes without intermediate
 allocation or copying; helpers for ordinary memory allocate and copy a temporary
 DMA image. These startup calls serialize on the controller's metadata mutex and
 complete before their buffers can be reused. Releasing metadata queue pairs ends
-this phase; worker request and shutdown paths use the asynchronous backend
-instead.
+this phase. Worker request and shutdown paths use the asynchronous backend.
+After all workers stop, a new startup probe reacquires one metadata queue pair
+per cached controller. Worker opens never reacquire released metadata queues.
 
 Either accelerator can initialize the one process-wide DPDK EAL, through the
 shared `spdk_env_init` wrapper. Calling this wrapper alone does not activate

@@ -57,6 +57,8 @@ struct SpdkPollResult {
 // SPDK paths use spdk://<PCI-domain>:<bus>:<device>.<function>/<nsid>, for
 // example spdk://69f9:00:00.0/1.  The namespace defaults to 1.
 bool IsSpdkStoragePath(std::string_view path) noexcept;
+// Probe before each startup, after any previous workers have stopped. This
+// reacquires one temporary metadata queue per controller on a warm restart.
 absl::StatusOr<SpdkStorageDeviceInfo> ProbeSpdkStorage(std::string_view path);
 
 // Blocking startup metadata I/O, before worker queues are created. These calls
