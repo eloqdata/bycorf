@@ -16,6 +16,7 @@
 
 #include "internal.h"
 #include <sys/domainset.h>
+#include <sys/mbuf.h>
 #include <sys/smr.h>
 #include <vm/uma.h>
 
@@ -133,16 +134,59 @@ uma_zone_t uma_zsecond_create(const char* name, uma_ctor ctor, uma_dtor dtor,
                      master->alignment - 1, master->flags & ~UMA_ZONE_SMR);
 }
 
-void* uma_zalloc_arg(uma_zone_t z, void* arg, int flags) {
-  unsigned n = __atomic_add_fetch(&z->current, 1, __ATOMIC_RELAXED);
-  if (z->maximum && n > (unsigned)z->maximum) {
-    __atomic_sub_fetch(&z->current, 1, __ATOMIC_RELAXED);
-    return NULL;
+// The primary mbuf zone is process-lived. A worker can reuse raw storage
+// after the destructor, but every allocation still runs the constructor.
+// Cached buffers stay charged to the zone. At its hard limit any worker can
+// take a spare, including one parked on an idle owner. Only the owner mutates
+// depth, so a remote take leaves an empty slot for the owner to skip.
+struct mbuf_cache {
+  unsigned depth;
+  void* items[32];
+} __aligned(64);
+static struct mbuf_cache mbuf_caches[MAXCPU];
+
+static void* take_mbuf(struct mbuf_cache* cache) {
+  while (cache->depth) {
+    void* p = __atomic_exchange_n(&cache->items[--cache->depth], NULL,
+                                  __ATOMIC_ACQUIRE);
+    if (p) return p;
   }
+  return NULL;
+}
+
+// On a miss at the zone limit take one spare. Explicit reclamation releases
+// all spares in one pass. Avoid writing to other workers' empty cache lines.
+static void* scan_mbuf_caches(bool drain) {
+  for (unsigned i = 0; i < bycorf_bsd_worker_count; ++i) {
+    struct mbuf_cache* cache = &mbuf_caches[i];
+    for (unsigned j = 0; j < nitems(cache->items); ++j) {
+      if (!__atomic_load_n(&cache->items[j], __ATOMIC_RELAXED)) continue;
+      void* p = __atomic_exchange_n(&cache->items[j], NULL, __ATOMIC_ACQUIRE);
+      if (!p) continue;
+      if (!drain) return p;
+      bycorf_bsd_host.release(p);
+      __atomic_sub_fetch(&zone_mbuf->current, 1, __ATOMIC_RELAXED);
+    }
+  }
+  return NULL;
+}
+
+void* uma_zalloc_arg(uma_zone_t z, void* arg, int flags) {
   size_t size = (z->flags & UMA_ZONE_PCPU)
                     ? UMA_PCPU_ALLOC_SIZE * bycorf_bsd_worker_count
                     : z->size;
-  void* p = bycorf_bsd_host.allocate(size, z->alignment);
+  void* p = z == zone_mbuf ? take_mbuf(&mbuf_caches[PCPU_GET(cpuid)]) : NULL;
+  if (!p) {
+    unsigned n = __atomic_add_fetch(&z->current, 1, __ATOMIC_RELAXED);
+    if (z->maximum && n > (unsigned)z->maximum) {
+      __atomic_sub_fetch(&z->current, 1, __ATOMIC_RELAXED);
+      if (z != zone_mbuf) return NULL;
+      p = scan_mbuf_caches(false);
+      if (!p) return NULL;
+    } else {
+      p = bycorf_bsd_host.allocate(size, z->alignment);
+    }
+  }
   if (p && (flags & M_ZERO)) memset(p, 0, size);
   if (p && z->init && z->init(p, z->size, flags)) {
     bycorf_bsd_host.release(p);
@@ -164,6 +208,13 @@ void uma_zfree_arg(uma_zone_t z, void* p, void* arg) {
   if (!p) return;
   if (z->dtor) z->dtor(p, z->size, arg);
   if (z->fini) z->fini(p, z->size);
+  if (z == zone_mbuf) {
+    struct mbuf_cache* cache = &mbuf_caches[PCPU_GET(cpuid)];
+    if (cache->depth < nitems(cache->items)) {
+      __atomic_store_n(&cache->items[cache->depth++], p, __ATOMIC_RELEASE);
+      return;
+    }
+  }
   bycorf_bsd_host.release(p);
   __atomic_sub_fetch(&z->current, 1, __ATOMIC_RELAXED);
 }
@@ -208,6 +259,7 @@ void uma_zfree_pcpu_arg(uma_zone_t z, void* item, void* arg) {
   uma_zfree_arg(z, item, arg);
 }
 void uma_zdestroy(uma_zone_t z) {
+  if (z == zone_mbuf) uma_zone_reclaim(z, UMA_RECLAIM_DRAIN);
   if (z->smr) {
     zone_reap(z, true);
     smr_destroy(z->smr);
@@ -221,7 +273,14 @@ int uma_zone_set_max(uma_zone_t z, int n) {
 }
 int uma_zone_get_max(uma_zone_t z) { return z->maximum; }
 int uma_zone_get_cur(uma_zone_t z) {
-  return __atomic_load_n(&z->current, __ATOMIC_RELAXED);
+  unsigned n = __atomic_load_n(&z->current, __ATOMIC_RELAXED);
+  if (z == zone_mbuf) {
+    for (unsigned i = 0; i < bycorf_bsd_worker_count; ++i)
+      for (unsigned j = 0; j < nitems(mbuf_caches[i].items) && n; ++j)
+        n -=
+            __atomic_load_n(&mbuf_caches[i].items[j], __ATOMIC_RELAXED) != NULL;
+  }
+  return n;
 }
 smr_t uma_zone_get_smr(uma_zone_t z) { return z->smr; }
 unsigned int uma_get_cache_align_mask(void) { return 63; }
@@ -234,9 +293,10 @@ void uma_zone_set_maxaction(uma_zone_t z, uma_maxaction_t action) {
   (void)action;
 }
 int uma_zone_exhausted(uma_zone_t z) {
-  return z->maximum && z->current >= (unsigned)z->maximum;
+  return z->maximum && uma_zone_get_cur(z) >= z->maximum;
 }
 void uma_zone_reclaim(uma_zone_t z, int req) {
   (void)req;
+  if (z == zone_mbuf) scan_mbuf_caches(true);
   if (z->smr) zone_reap(z, false);
 }

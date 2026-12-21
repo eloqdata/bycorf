@@ -132,6 +132,10 @@ bridges, and worker-driven task dispatch; it does not embed a BSD scheduler.
 It targets AArch64 and x86-64 using private, target-specific headers. Per-CPU
 access uses worker TLS and distinct UMA offsets, including SMR reader state;
 native kernel register and physical-map assumptions do not cross the host ABI.
+Each owner keeps a bounded cache of primary mbuf storage between destructor
+and constructor calls. Cached storage counts toward the shared zone limit.
+At capacity another owner can claim idle storage without waiting for the
+caching worker to run.
 
 The prototype's kernel registries, VNETs, and EAL have process lifetime. It
 supports one runtime per process. Network I/O and descriptors stop on worker

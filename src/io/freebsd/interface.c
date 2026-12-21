@@ -153,11 +153,17 @@ static void input(const void* bytes, size_t length, bool local) {
         memcmp(frame + 30, &config.address, 4) != 0)
       return;
   }
-  struct mbuf* m = m_getcl(M_NOWAIT, MT_DATA, M_PKTHDR);
+  _Static_assert(ETHER_MAX_LEN + ETHER_ALIGN <= MCLBYTES, "RX cluster size");
+  // ACKs and short requests fit alongside the packet header. Avoid a
+  // separate cluster while keeping IP headers naturally aligned.
+  struct mbuf* m =
+      length <= MHLEN - ETHER_ALIGN ? m_gethdr(M_NOWAIT, MT_DATA) : NULL;
+  if (!m) m = m_getcl(M_NOWAIT, MT_DATA, M_PKTHDR);
   if (!m) {
     if_inc_counter(interface, IFCOUNTER_IQDROPS, 1);
     return;
   }
+  m->m_data += ETHER_ALIGN;
   m->m_len = m->m_pkthdr.len = length;
   m->m_pkthdr.rcvif = interface;
   memcpy(mtod(m, void*), bytes, length);

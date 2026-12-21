@@ -22,6 +22,7 @@
 namespace {
 std::deque<std::vector<unsigned char>> packets;
 unsigned wire_packets = 0;
+unsigned mbuf_allocations = 0;
 enum class Reject { kNone, kBeforeCopy, kAfterCopy };
 Reject reject_next = Reject::kNone;
 constexpr uint32_t kAddress = 0xc6130002;
@@ -141,6 +142,8 @@ void Exchange(struct socket* source, struct socket* target) {
 void CheckLocalConnect() {
   bycorf_bsd_host host{
       [](size_t n, size_t alignment) -> void* {
+        // The pinned FreeBSD port aligns primary mbufs to MSIZE (256).
+        if (n == 256 && alignment == 256) ++mbuf_allocations;
         void* p = nullptr;
         if (posix_memalign(&p, alignment, n)) return nullptr;
         std::memset(p, 0xa5, n);
@@ -215,6 +218,13 @@ void CheckLocalConnect() {
       bycorf_bsd_receive(accepted, &probe, 0, &received) == 0 && received == 0,
       "empty read on an idle connection");
   CheckGatheredSend(accepted, client);
+  const unsigned initial = mbuf_allocations;
+  for (unsigned i = 0; i < 64; ++i) {
+    Pump();
+    CheckGatheredSend(accepted, client);
+  }
+  Check(mbuf_allocations - initial < 64,
+        "reuse primary mbufs across short sends");
   CheckVectorProgress(accepted, client);
   Exchange(client, accepted);
   Exchange(accepted, client);
