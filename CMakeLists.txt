@@ -584,7 +584,8 @@ if (BYCORF_BUILD_TESTS)
       bycorf::core GTest::gtest_main)
     target_include_directories(bycorf_dpdk_handle_reuse_tests PRIVATE src/io)
     target_link_options(bycorf_dpdk_handle_reuse_tests PRIVATE
-      "LINKER:--wrap=bycorf_bsd_send" "LINKER:--wrap=bycorf_bsd_connect")
+      "LINKER:--wrap=bycorf_bsd_send" "LINKER:--wrap=bycorf_bsd_sendv"
+      "LINKER:--wrap=bycorf_bsd_connect")
     bycorf_discover_tests(bycorf_dpdk_handle_reuse_tests 30 "runtime;net;dpdk;stub")
 
     add_executable(bycorf_dpdk_memory_startup_tests

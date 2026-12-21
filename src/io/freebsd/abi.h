@@ -80,6 +80,9 @@ uint64_t bycorf_bsd_deadline_ns(void);
 // Socket pointers are opaque user-stack handles, never Linux file descriptors.
 // Errors are positive FreeBSD errno values; the host adapter translates them.
 struct socket;
+// Linux and FreeBSD both use {void* iov_base, size_t iov_len} on the
+// supported targets. Keep the host and stack socket headers isolated.
+struct iovec;
 int bycorf_bsd_listen(uint32_t address, uint16_t port, int backlog,
                       struct socket** result);
 int bycorf_bsd_accept(struct socket* listener, struct socket** result);
@@ -91,6 +94,11 @@ int bycorf_bsd_receive(struct socket* socket, void* buffer, size_t size,
                        size_t* received);
 int bycorf_bsd_send(struct socket* socket, const void* buffer, size_t size,
                     size_t* sent);
+// Borrow the caller's vectors for one nonblocking TCP send. A successful
+// prefix (possibly ending within a vector) is reported in bytes. The caller
+// retains the original descriptors and retries the unsent suffix.
+int bycorf_bsd_sendv(struct socket* socket, const struct iovec* vectors,
+                     size_t count, size_t* sent);
 int bycorf_bsd_close(struct socket* socket);
 int bycorf_bsd_peer(struct socket* socket, uint32_t* address, uint16_t* port);
 int bycorf_bsd_receive_idle(struct socket* socket);

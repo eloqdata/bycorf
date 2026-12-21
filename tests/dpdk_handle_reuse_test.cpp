@@ -24,9 +24,19 @@ unsigned send_calls = 0;
 // only readiness is controlled so old operations deterministically stay queued.
 extern "C" int __wrap_bycorf_bsd_send(struct socket*, const void*, size_t size,
                                       size_t* sent) {
+  EXPECT_NE(scenario, "sendv");
   ++send_calls;
   *sent = scenario == "completion" ? size : 0;
   return *sent ? 0 : 35;  // FreeBSD EAGAIN.
+}
+extern "C" int __wrap_bycorf_bsd_sendv(struct socket*, const iovec* vectors,
+                                       size_t count, size_t* sent) {
+  EXPECT_EQ(scenario, "sendv");
+  EXPECT_EQ(count, 3U);
+  if (count == 3) EXPECT_EQ(vectors[0].iov_len, 2U);
+  ++send_calls;
+  *sent = 0;
+  return 35;  // FreeBSD EAGAIN.
 }
 extern "C" int __wrap_bycorf_bsd_connect(struct socket*, uint32_t, uint16_t) {
   return scenario == "connect-error" ? 61 : 36;  // ECONNREFUSED / EINPROGRESS.
@@ -81,10 +91,11 @@ bycorf::Task<absl::Status> CheckReuse(bycorf::Worker& worker) {
   }
   Completion completion;
   std::array<std::byte, 8> bytes{};
-  iovec vector{bytes.data(), bytes.size()};
+  iovec vectors[] = {
+      {bytes.data(), 2}, {bytes.data() + 2, 4}, {bytes.data() + 6, 2}};
   msghdr message{};
-  message.msg_iov = &vector;
-  message.msg_iovlen = 1;
+  message.msg_iov = vectors;
+  message.msg_iovlen = std::size(vectors);
   bycorf::Connection connection;
   connection.worker_ = &worker;
   connection.file_.fd_ = old;
