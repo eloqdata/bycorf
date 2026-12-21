@@ -206,6 +206,14 @@ void CheckLocalConnect() {
   error = bycorf_bsd_connect_status(client);
   Check(error == 0, "local handshake", error);
   Check(bycorf_bsd_accept(listener, &accepted) == 0, "local accept");
+  unsigned char probe;
+  size_t received = 1;
+  Check(
+      bycorf_bsd_receive(accepted, &probe, 1, &received) == 35 && received == 0,
+      "idle connected receive would block");
+  Check(
+      bycorf_bsd_receive(accepted, &probe, 0, &received) == 0 && received == 0,
+      "empty read on an idle connection");
   CheckGatheredSend(accepted, client);
   CheckVectorProgress(accepted, client);
   Exchange(client, accepted);
