@@ -640,6 +640,19 @@ if (BYCORF_BUILD_TESTS)
     endforeach()
     bycorf_discover_tests(bycorf_spdk_backpressure_tests 30 "runtime;storage;spdk;stub")
 
+    # Exercise callouts with a fake clock without exporting private symbols.
+    add_custom_command(OUTPUT "${BYCORF_FREEBSD_DIR}/timer_test.o"
+      COMMAND "${BYCORF_FREEBSD_CC}" "@${BYCORF_FREEBSD_DIR}/compile.rsp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/freebsd_timer_test.c"
+        -o "${BYCORF_FREEBSD_DIR}/timer_test.o"
+      DEPENDS "${BYCORF_FREEBSD_ARCHIVE}" tests/freebsd_timer_test.c VERBATIM)
+    add_executable(bycorf_freebsd_timer_test "${BYCORF_FREEBSD_DIR}/timer_test.o"
+      "${BYCORF_FREEBSD_DIR}/src_io_freebsd_timers.c.o")
+    set_target_properties(bycorf_freebsd_timer_test PROPERTIES LINKER_LANGUAGE C)
+    target_link_options(bycorf_freebsd_timer_test PRIVATE "LINKER:--gc-sections")
+    add_test(NAME FreeBsd.CalloutWheel COMMAND bycorf_freebsd_timer_test)
+    set_tests_properties(FreeBsd.CalloutWheel PROPERTIES TIMEOUT 15 LABELS "runtime;net;freebsd")
+
     add_executable(bycorf_freebsd_local_connect_tests
       tests/freebsd_local_connect_test.cpp)
     target_link_libraries(bycorf_freebsd_local_connect_tests PRIVATE bycorf_freebsd GTest::gtest_main)

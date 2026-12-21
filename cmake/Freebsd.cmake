@@ -27,7 +27,10 @@ set(BYCORF_FREEBSD_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/freebsd/libbycorf_freebs
 file(GLOB_RECURSE BYCORF_FREEBSD_INPUTS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party/freebsd/*"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/io/freebsd/*")
+set(BYCORF_FREEBSD_DIR "${CMAKE_CURRENT_BINARY_DIR}/freebsd")
 add_custom_command(OUTPUT "${BYCORF_FREEBSD_ARCHIVE}"
+  BYPRODUCTS "${BYCORF_FREEBSD_DIR}/compile.rsp"
+    "${BYCORF_FREEBSD_DIR}/src_io_freebsd_timers.c.o"
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_freebsd.py"
     --source "${CMAKE_CURRENT_SOURCE_DIR}"
     --output "${CMAKE_CURRENT_BINARY_DIR}/freebsd" --cc "${BYCORF_FREEBSD_CC}"
