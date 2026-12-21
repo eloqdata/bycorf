@@ -24,6 +24,7 @@
 #include <rte_lcore.h>
 #include <rte_malloc.h>
 #include <rte_mbuf.h>
+#include <rte_prefetch.h>
 #include <rte_ring.h>
 #include <sys/random.h>
 #include <unistd.h>
@@ -453,6 +454,10 @@ class DpdkBackend::Impl {
     if (id < fabric.queues) {
       rte_mbuf* packets[kBurst];
       const unsigned n = rte_eth_rx_burst(fabric.port, id, packets, kBurst);
+      // Each route decision needs the Ethernet/IP/TCP headers. Start
+      // fetching the rest of the burst before entering the first TCP stack.
+      for (unsigned i = 1; i < n; ++i)
+        rte_prefetch0(rte_pktmbuf_mtod(packets[i], const void*));
       for (unsigned i = 0; i < n; ++i) Route(packets[i]);
       work |= n != 0;
     }
@@ -747,9 +752,14 @@ absl::Status DpdkBackend::PrepareRuntime(unsigned workers) {
     fabric.lanes[i].rx =
         rte_ring_create(("bycorf_rx_" + std::to_string(i)).c_str(), kQueueSize,
                         SOCKET_ID_ANY, RING_F_SC_DEQ);
+    // Physical output maps worker id to id % queues. With a dedicated
+    // queue pair only its owner can produce TX. Local delivery and control
+    // fan-out still share the multi-producer RX rings.
+    const unsigned tx_flags =
+        RING_F_SC_DEQ | (fabric.queues == workers ? RING_F_SP_ENQ : 0);
     fabric.lanes[i].tx =
         rte_ring_create(("bycorf_tx_" + std::to_string(i)).c_str(), kQueueSize,
-                        SOCKET_ID_ANY, RING_F_SC_DEQ);
+                        SOCKET_ID_ANY, tx_flags);
     if (!fabric.lanes[i].rx || !fabric.lanes[i].tx) {
       StopPort();
       return DeviceError("forwarding rings", rte_errno);
