@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/inlined_vector.h"
 #include "bycorf/io/completion.h"
 #if BYCORF_KERNEL_BYPASS
 #include "bycorf/io/dpdk_backend.h"
@@ -657,7 +658,9 @@ Task<absl::Status> TcpStream::WriteAll(std::span<const std::byte> buffer) {
 }
 
 Task<absl::Status> TcpStream::WriteAllV(std::span<const iovec> buffers) {
-  std::vector<iovec> remaining;
+  // Keep short framed writes in the coroutine. Partial writes still update
+  // a private cursor, so the caller can share its descriptors and payload.
+  absl::InlinedVector<iovec, 4> remaining;
   remaining.reserve(buffers.size());
   for (const iovec& buffer : buffers) {
     if (buffer.iov_len != 0) remaining.push_back(buffer);
@@ -665,8 +668,15 @@ Task<absl::Status> TcpStream::WriteAllV(std::span<const iovec> buffers) {
 
   std::size_t first = 0;
   while (first < remaining.size()) {
-    auto result =
-        co_await WriteSomeV(std::span<const iovec>(remaining).subspan(first));
+    const auto pending = std::span<const iovec>(remaining).subspan(first);
+    // Match WriteAll's direct plain transport path. TLS still serializes
+    // vectors through WriteSomeV to preserve its encryption lifecycle.
+    absl::StatusOr<std::size_t> result;
+    if (tls_ != nullptr) {
+      result = co_await WriteSomeV(pending);
+    } else {
+      result = co_await WriteRawSomeV(pending);
+    }
     if (!result.ok()) co_return result.status();
     if (*result == 0) {
       co_return absl::Status(absl::StatusCode::kInternal,

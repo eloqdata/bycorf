@@ -380,7 +380,7 @@ target_link_libraries(bycorf PUBLIC
   absl::status
   absl::statusor
 )
-target_link_libraries(bycorf PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(bycorf PRIVATE OpenSSL::SSL OpenSSL::Crypto absl::inlined_vector)
 
 # GCC lowers symmetric coroutine transfers to growing native calls unless
 # sibling-call optimization is enabled, including at -O0. Task is a public
