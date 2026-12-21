@@ -29,6 +29,7 @@
 #include <cstring>
 
 #include "absl/base/attributes.h"
+#include "bycorf/io/backend_options.h"
 #include "bycorf/runtime/worker.h"
 #include "spdlog/spdlog.h"
 
@@ -515,6 +516,15 @@ absl::Status IoUringBackend::Submit() {
   // Enter does not dispatch application callbacks, so an empty software queue
   // stays empty through this call and needs no before/after drain checks.
   if (initialized_ && pending_io_.empty()) [[likely]] {
+    // A DPDK worker may have only the wake poll and future timers for
+    // millions of rounds. SINGLE_ISSUER without SQPOLL makes sq_ready
+    // include short submissions. TASKRUN_FLAG advertises deferred work;
+    // NODROP overflow must also force an enter even when the SQ is empty.
+    // Poll and the final blocking wait still reap directly posted CQEs.
+    if (DpdkNetworkEnabled() && io_uring_sq_ready(&ring_) == 0 &&
+        !(IO_URING_READ_ONCE(*ring_.sq.kflags) &
+          (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)))
+      return absl::OkStatus();
     const int rc = io_uring_submit_and_get_events(&ring_);
     if (rc >= 0) [[likely]]
       return absl::OkStatus();

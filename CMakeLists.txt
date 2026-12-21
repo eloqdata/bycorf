@@ -609,7 +609,8 @@ if (BYCORF_BUILD_TESTS)
       ${BYCORF_DPDK_COMPILE_FLAGS})
     foreach(symbol IN ITEMS rte_eth_dev_configure rte_eth_dev_info_get
         rte_eth_dev_rx_intr_ctl_q_get_fd rte_eth_dev_rx_intr_enable
-        rte_eth_dev_rx_intr_disable bycorf_bsd_deadline_ns)
+        rte_eth_dev_rx_intr_disable bycorf_bsd_deadline_ns
+        io_uring_submit_and_get_events)
       target_link_options(bycorf_dpdk_adaptive_tests PRIVATE
         "LINKER:--wrap=${symbol}")
     endforeach()
