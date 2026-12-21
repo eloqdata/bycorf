@@ -32,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -127,6 +128,9 @@ struct Fabric {
   std::string driver;
   // Populated before workers start, immutable throughout their lifetime.
   absl::flat_hash_map<std::uint16_t, std::vector<unsigned>> listener_workers;
+  // Configured all-worker listeners cannot be allocated as client ports.
+  // Mark them once so RSS can bypass the placement map on physical RX.
+  std::bitset<65536> rss_listeners;
   // A source port retains its owner through TIME_WAIT and is reused only by
   // that worker. Unused ephemeral ports still follow ordinary listener routing.
   // Zero = unused; worker + 1 = client stripe; UINT_MAX = listening port.
@@ -152,6 +156,7 @@ int Destination(const unsigned char* frame, std::size_t length,
   if (frame[23] == 1) return -2;  // ICMP errors can concern any local TCP flow.
   if (frame[23] != 6 || length < 14 + ihl + 20) return -1;
   const unsigned destination_port = Read16(frame + 16 + ihl);
+  if (fabric.rss_listeners[destination_port]) return static_cast<int>(rx_owner);
   const auto& placements = std::as_const(fabric.listener_workers);
   const auto placement = placements.find(destination_port);
   if (placement == placements.end()) {
@@ -653,6 +658,11 @@ absl::Status DpdkBackend::PrepareRuntime(unsigned workers) {
     return absl::InvalidArgumentError(
         "BYCORF_DPDK_RX_STEERING must be hash or rss");
   fabric.rss_owner = steering && std::string_view(steering) == "rss";
+  fabric.rss_listeners.reset();
+  if (fabric.rss_owner) {
+    for (const auto& [port, placement] : fabric.listener_workers)
+      if (placement.size() == workers) fabric.rss_listeners.set(port);
+  }
   const char* address = std::getenv("BYCORF_DPDK_IP");
   const char* netmask = std::getenv("BYCORF_DPDK_NETMASK");
   const char* gateway = std::getenv("BYCORF_DPDK_GATEWAY");
