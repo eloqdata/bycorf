@@ -144,14 +144,10 @@ int bycorf_bsd_receive(struct socket* so, void* buffer, size_t size,
   // The native API can return EWOULDBLOCK after consuming part of a stream.
   return *received ? 0 : error;
 }
-int bycorf_bsd_send(struct socket* so, const void* buffer, size_t size,
-                    size_t* sent) {
-  assert_owner(so);
-  *sent = 0;
-  if (size > INT_MAX) return EINVAL;
-  struct iovec iov = {.iov_base = __DECONST(void*, buffer), .iov_len = size};
-  struct uio uio = {.uio_iov = &iov,
-                    .uio_iovcnt = 1,
+static int send_iov(struct socket* so, struct iovec* iov, int count,
+                    size_t size, size_t* sent) {
+  struct uio uio = {.uio_iov = iov,
+                    .uio_iovcnt = count,
                     .uio_resid = size,
                     .uio_segflg = UIO_SYSSPACE,
                     .uio_rw = UIO_WRITE,
@@ -160,6 +156,35 @@ int bycorf_bsd_send(struct socket* so, const void* buffer, size_t size,
                      curthread);
   *sent = size - uio.uio_resid;
   return *sent ? 0 : error;
+}
+int bycorf_bsd_send(struct socket* so, const void* buffer, size_t size,
+                    size_t* sent) {
+  assert_owner(so);
+  *sent = 0;
+  if (size > INT_MAX) return EINVAL;
+  struct iovec iov = {.iov_base = __DECONST(void*, buffer), .iov_len = size};
+  return send_iov(so, &iov, 1, size, sent);
+}
+int bycorf_bsd_sendv(struct socket* so, const struct iovec* vectors,
+                     size_t count, size_t* sent) {
+  assert_owner(so);
+  *sent = 0;
+  // uiomove advances both fields in each iovec. Copy only descriptors, so
+  // WriteAllV can still use the originals to apply a partial completion.
+  // Bound stack use and keep the byte result representable by IoCompletion.
+  struct iovec scratch[16];
+  unsigned used = 0;
+  size_t total = 0;
+  for (size_t i = 0; i < count && used < nitems(scratch); ++i) {
+    if (!vectors[i].iov_len) continue;
+    const size_t len = MIN(vectors[i].iov_len, INT_MAX - total);
+    scratch[used++] =
+        (struct iovec){.iov_base = vectors[i].iov_base, .iov_len = len};
+    total += len;
+    if (total == INT_MAX) break;
+  }
+  if (!used) return 0;
+  return send_iov(so, scratch, used, total, sent);
 }
 int bycorf_bsd_close(struct socket* so) {
   assert_owner(so);

@@ -155,6 +155,11 @@ transfer a live socket to another worker need explicit adaptation. Accepted
 and outgoing IPv4 TCP use BSD; Unix sockets retain the kernel path. IPv6 DPDK
 listeners and clients are unsupported.
 
+For vectored TCP writes the DPDK backend submits a bounded prefix to BSD in
+one socket call. BSD advances private copies of the descriptors, leaving the
+caller's vectors intact. Completion counts bytes, so `WriteAllV` can retry
+the remaining suffix even when a write ends inside a vector.
+
 The prototype copies MTU-sized frames between DPDK and BSD and copies received
 bytes into per-connection buffers. On output, the host synchronously copies a
 borrowed BSD packet into host-owned storage before the stack releases its mbuf;

@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <gtest/gtest.h>
 #include <sys/random.h>
+#include <sys/uio.h>
 #include <time.h>
 
 #include <array>
@@ -47,6 +48,72 @@ void Pump() {
   Check(packets.empty(), "bounded local packet progress");
   bycorf_bsd_poll();
 }
+void CheckGatheredSend(struct socket* source, struct socket* target) {
+  // Accepted sockets use TCP_NODELAY. A sub-MSS framed reply should reach TCP
+  // as one write even when an empty vector separates the header and payload.
+  unsigned char header[] = "$4\r\n";
+  unsigned char payload[] = {0, 1, 2, 255};
+  unsigned char tail[] = "\r\n";
+  const iovec vectors[] = {{header, 4}, {}, {payload, 4}, {tail, 2}};
+  size_t sent = 1;
+  Check(bycorf_bsd_sendv(source, vectors + 1, 1, &sent) == 0 && !sent,
+        "empty vector");
+  Check(packets.empty(), "idle before gathered send");
+  Check(bycorf_bsd_sendv(source, vectors, std::size(vectors), &sent) == 0 &&
+            sent == 10,
+        "gathered send");
+  Check(packets.size() == 1, "one packet for a short gathered reply");
+  Check(vectors[0].iov_base == header && vectors[0].iov_len == 4 &&
+            vectors[2].iov_base == payload && vectors[2].iov_len == 4 &&
+            vectors[3].iov_base == tail && vectors[3].iov_len == 2,
+        "caller retains the original vector cursors");
+  Pump();
+  unsigned char actual[10];
+  size_t received = 0;
+  Check(bycorf_bsd_receive(target, actual, sizeof(actual), &received) == 0 &&
+            received == sizeof(actual) &&
+            std::memcmp(actual, "$4\r\n\0\1\2\xff\r\n", sizeof(actual)) == 0,
+        "binary gathered reply");
+}
+
+void CheckVectorProgress(struct socket* source, struct socket* target) {
+  // Stall ACKs until TCP applies backpressure. Odd-sized slices make a short
+  // completion likely to split a descriptor as well as the overall request.
+  constexpr size_t kSlice = 8191, kCount = 129;
+  std::vector<unsigned char> expected(kCount * kSlice), actual(expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) expected[i] = i * 37;
+  size_t sent = 0, received = 0;
+  bool blocked = false;
+  const auto deadline = Now(CLOCK_MONOTONIC) + 5000000000;
+  while (received < actual.size() && Now(CLOCK_MONOTONIC) < deadline) {
+    size_t n = 0;
+    if (sent < expected.size()) {
+      std::array<iovec, kCount> vectors;
+      size_t count = 0;
+      for (size_t i = sent; i < expected.size();) {
+        const size_t length = kSlice - i % kSlice;
+        vectors[count++] = {expected.data() + i, length};
+        i += length;
+      }
+      const int error = bycorf_bsd_sendv(source, vectors.data(), count, &n);
+      Check((error == 0 && n > 0 && n <= expected.size() - sent) ||
+                (error == 35 && !n),
+            "vectored send progress", error);
+      sent += n;
+      if (!blocked && !error) continue;
+      blocked = true;
+    }
+    Pump();
+    const int error = bycorf_bsd_receive(target, actual.data() + received,
+                                         actual.size() - received, &n);
+    Check(error == 0 || error == 35, "vectored receive", error);
+    received += n;
+  }
+  Check(blocked && sent == expected.size() && actual == expected &&
+            received == actual.size(),
+        "complete vectored payload after backpressure");
+}
+
 void Exchange(struct socket* source, struct socket* target) {
   std::array<unsigned char, 32769> expected{}, actual{};
   for (size_t i = 0; i < expected.size(); ++i) expected[i] = i * 37;
@@ -139,6 +206,8 @@ void CheckLocalConnect() {
   error = bycorf_bsd_connect_status(client);
   Check(error == 0, "local handshake", error);
   Check(bycorf_bsd_accept(listener, &accepted) == 0, "local accept");
+  CheckGatheredSend(accepted, client);
+  CheckVectorProgress(accepted, client);
   Exchange(client, accepted);
   Exchange(accepted, client);
   reject_next = Reject::kBeforeCopy;

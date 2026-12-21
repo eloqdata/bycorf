@@ -513,16 +513,10 @@ class DpdkBackend::Impl {
       std::size_t sent = 0;
       int error = so ? 0 : EBADF;
       if (so && request.message) {
-        // Sendv exposes a stream, so completing after a prefix is valid. The
-        // caller owns iovecs until Complete and resubmits any unsent suffix.
-        for (std::size_t v = 0; v < request.message->msg_iovlen; ++v) {
-          const auto& iov = request.message->msg_iov[v];
-          std::size_t part = 0;
-          const auto size = std::min<std::size_t>(iov.iov_len, INT_MAX - sent);
-          error = BsdError(bycorf_bsd_send(so, iov.iov_base, size, &part));
-          sent += part;
-          if (error || part < iov.iov_len || sent >= INT_MAX) break;
-        }
+        // With TCP_NODELAY, separate sends can turn each piece of a small
+        // reply into its own packet. Give TCP the gathered prefix together.
+        error = BsdError(bycorf_bsd_sendv(so, request.message->msg_iov,
+                                          request.message->msg_iovlen, &sent));
       } else if (so) {
         error = BsdError(bycorf_bsd_send(
             so, request.bytes.data(),
