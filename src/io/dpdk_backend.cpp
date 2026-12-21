@@ -507,8 +507,10 @@ class DpdkBackend::Impl {
       }
       work = true;
     }
-    for (std::size_t i = 0; i < sends.size();) {
-      auto request = sends[i];
+    // Complete a burst in submission order and compact blocked requests once.
+    // Erasing each ready entry shifts every later socket pin on every send or
+    // read. Only queued callbacks need their own pin after compaction.
+    std::erase_if(sends, [&](const Request& request) {
       BsdSocket* so = request.socket.get();
       std::size_t sent = 0;
       int error = so ? 0 : EBADF;
@@ -522,17 +524,13 @@ class DpdkBackend::Impl {
             so, request.bytes.data(),
             std::min<std::size_t>(request.bytes.size(), INT_MAX), &sent));
       }
-      if (error == EAGAIN && !sent) {
-        ++i;
-        continue;
-      }
-      sends.erase(sends.begin() + i);
+      if (error == EAGAIN && !sent) return false;
       QueueCompletion(request.tag, sent ? static_cast<int>(sent) : -error,
-                      kCompletionNone, std::move(request.socket));
+                      kCompletionNone, request.socket);
       work = true;
-    }
-    for (std::size_t i = 0; i < reads.size();) {
-      const auto request = reads[i];
+      return true;
+    });
+    std::erase_if(reads, [&](const ConnectionRequest& request) {
       Connection* c = request.connection;
       BsdSocket* so = request.socket.get();
       std::size_t got = 0;
@@ -541,11 +539,7 @@ class DpdkBackend::Impl {
               ? BsdError(bycorf_bsd_receive(so, c->read_buffer_.data(),
                                             c->read_buffer_.size(), &got))
               : ECANCELED;
-      if (error == EAGAIN) {
-        ++i;
-        continue;
-      }
-      reads.erase(reads.begin() + i);
+      if (error == EAGAIN) return false;
       if (got) {
         c->received_buffers_.push_back({0, static_cast<std::uint32_t>(got), 0});
         if (track_idle_time) c->last_active_ms_ = NowNs() / 1'000'000;
@@ -556,7 +550,8 @@ class DpdkBackend::Impl {
                                                 std::strerror(error));
       FinishRead(c);
       work = true;
-    }
+      return true;
+    });
     for (std::size_t i = 0; i < disconnects.size();) {
       const auto request = disconnects[i];
       Connection* c = request.connection;
@@ -582,6 +577,11 @@ class DpdkBackend::Impl {
     work |= !batch.empty();
     for (const auto& item : batch)
       item.tag->Complete(*worker, item.result, item.flags);
+    // Reuse the storage unless callbacks have queued the next batch.
+    if (completions.empty()) {
+      batch.clear();
+      completions.swap(batch);
+    }
     return work;
   }
 };

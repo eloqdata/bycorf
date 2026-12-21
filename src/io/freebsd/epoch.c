@@ -64,6 +64,11 @@ void epoch_call(epoch_t e, epoch_callback_t callback, epoch_context_t context) {
                 (ck_epoch_cb_t*)callback);
 }
 void bycorf_bsd_epoch_poll(void) {
-  for (struct epoch* e = epochs; e; e = e->next)
-    ck_epoch_poll(&e->records[PCPU_GET(cpuid)]);
+  for (struct epoch* e = epochs; e; e = e->next) {
+    ck_epoch_record_t* record = &e->records[PCPU_GET(cpuid)];
+    // Only this worker queues and dispatches callbacks on its record.
+    // Polling an empty record would scan every worker and contend on the
+    // global epoch. Workers with pending callbacks still drive grace periods.
+    if (record->n_pending) ck_epoch_poll(record);
+  }
 }

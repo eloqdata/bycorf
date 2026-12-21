@@ -27,6 +27,24 @@ _Thread_local volatile time_t time_second;
 _Thread_local volatile time_t time_uptime;
 static uint64_t boot_ns;
 static _Thread_local struct callout_tailq pending;
+// Retransmit and delayed ACK deadlines advance in separate groups. Remember
+// a few insertion points in the sorted queue so interleaved resets do not
+// keep restarting at the head. These are hints only, never rounded deadlines.
+static _Thread_local struct callout* recent[16];
+
+static struct callout** insertion_hint(sbintime_t deadline) {
+  // sbintime_t has 32 fractional bits. A 1/128-second slot separates TCP's
+  // 30 ms minimum retransmit timeout from its 40 ms delayed ACK timeout.
+  return &recent[((uint64_t)deadline >> 25) % nitems(recent)];
+}
+
+static void remove_pending(struct callout* c) {
+  // Both cancellation and expiry can free the enclosing socket immediately.
+  struct callout** hint = insertion_hint(c->c_time);
+  if (*hint == c) *hint = NULL;
+  TAILQ_REMOVE(&pending, c, c_links.tqe);
+  c->c_iflags &= ~CALLOUT_PENDING;
+}
 
 static sbintime_t uptime_sbt(void) {
   uint64_t ns = bycorf_bsd_host.monotonic_ns() - boot_ns + 1000000000;
@@ -99,8 +117,7 @@ int _callout_stop_safe(struct callout* c, int flags) {
   if (c->c_cpu != PCPU_GET(cpuid))
     panic("cross-worker FreeBSD callout cancellation");
   if (!(c->c_iflags & CALLOUT_PENDING)) return 0;
-  TAILQ_REMOVE(&pending, c, c_links.tqe);
-  c->c_iflags &= ~CALLOUT_PENDING;
+  remove_pending(c);
   c->c_flags &= ~CALLOUT_ACTIVE;
   return 1;
 }
@@ -124,14 +141,20 @@ int callout_reset_sbt_on(struct callout* c, sbintime_t sbt,
   c->c_arg = arg;
   c->c_flags |= CALLOUT_ACTIVE;
   c->c_iflags |= CALLOUT_PENDING;
-  struct callout* at;
-  TAILQ_FOREACH(at, &pending, c_links.tqe) {
-    if (c->c_time < at->c_time) {
-      TAILQ_INSERT_BEFORE(at, c, c_links.tqe);
-      return replaced;
-    }
+  struct callout* last = TAILQ_LAST(&pending, callout_tailq);
+  if (!last || last->c_time <= c->c_time) {
+    TAILQ_INSERT_TAIL(&pending, c, c_links.tqe);
+    return replaced;
   }
-  TAILQ_INSERT_TAIL(&pending, c, c_links.tqe);
+  // Skip only entries known to precede this deadline. The tail is strictly
+  // later, and walking past equal timestamps preserves FIFO order.
+  struct callout** hint = insertion_hint(c->c_time);
+  struct callout* at = *hint && (*hint)->c_time <= c->c_time
+                           ? TAILQ_NEXT(*hint, c_links.tqe)
+                           : TAILQ_FIRST(&pending);
+  while (at->c_time <= c->c_time) at = TAILQ_NEXT(at, c_links.tqe);
+  TAILQ_INSERT_BEFORE(at, c, c_links.tqe);
+  *hint = c;
   return replaced;
 }
 int callout_schedule(struct callout* c, int n) {
@@ -145,8 +168,7 @@ void bycorf_bsd_callout_poll(void) {
   for (unsigned n = 0; n < 256; ++n) {
     struct callout* c = TAILQ_FIRST(&pending);
     if (!c || c->c_time > now) break;
-    TAILQ_REMOVE(&pending, c, c_links.tqe);
-    c->c_iflags &= ~CALLOUT_PENDING;
+    remove_pending(c);
     struct lock_object* lock = c->c_lock;
     const bool unlock = !(c->c_flags & CALLOUT_RETURNUNLOCKED);
     void (*fn)(void*) = c->c_func;

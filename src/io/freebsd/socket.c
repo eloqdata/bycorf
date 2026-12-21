@@ -131,6 +131,14 @@ int bycorf_bsd_receive(struct socket* so, void* buffer, size_t size,
   assert_owner(so);
   *received = 0;
   if (size > INT_MAX) return EINVAL;
+  // The owning worker is the only producer of socket input. An idle poll
+  // cannot race with a packet or a timer here. Match the empty-buffer case
+  // in soreceive_generic_locked. BSD must still consume pending errors and
+  // handle EOF, zero-sized reads and mbufs carrying only control information.
+  if (size && (so->so_state & SS_ISCONNECTED) && !so->so_rcv.sb_mb &&
+      !so->so_error && !so->so_rerror &&
+      !(so->so_rcv.sb_state & SBS_CANTRCVMORE))
+    return EAGAIN;
   struct iovec iov = {.iov_base = buffer, .iov_len = size};
   struct uio uio = {.uio_iov = &iov,
                     .uio_iovcnt = 1,

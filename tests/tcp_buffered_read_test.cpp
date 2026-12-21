@@ -377,6 +377,46 @@ bycorf::Task<absl::Status> AbortPendingSend(
   co_return status;
 }
 
+bycorf::Task<absl::Status> CheckVectoredWrites(bycorf::Worker& worker) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair))
+    co_return absl::ErrnoToStatus(errno, "socketpair");
+  absl::Cleanup close_peer = [&] { close(pair[1]); };
+  bycorf::Connection initial;
+  initial.worker_ = &worker;
+  initial.file_.fd_ = pair[0];
+  initial.closed_ = false;
+  auto* connection = worker.AddConnection(std::move(initial));
+  bycorf::TcpStream stream(connection);
+  auto storage = stream.BorrowStorage();
+  absl::Cleanup close = [&] { (void)stream.Close(); };
+  // Exercise both inline and larger descriptor lists on a real socket.
+  char payload[] = "hello";
+  const iovec vectors[] = {{payload, 1},     {},
+                           {payload + 1, 1}, {payload + 2, 1},
+                           {payload + 3, 1}, {payload + 4, 1}};
+  auto status = co_await stream.WriteAllV(std::span(vectors).subspan(1, 1));
+  if (!status.ok()) co_return status;
+  status = co_await stream.WriteAllV(std::span(vectors).first(3));
+  if (!status.ok()) co_return status;
+  status = co_await stream.WriteAllV(vectors);
+  if (!status.ok()) co_return status;
+  char bytes[7];
+  for (size_t n = 0; n < sizeof(bytes);) {
+    const auto got = recv(pair[1], bytes + n, sizeof(bytes) - n, 0);
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) co_return absl::InternalError("incomplete gathered write");
+    n += got;
+  }
+  co_return Check(std::string_view(bytes, sizeof(bytes)) == "hehello" &&
+                      vectors[0].iov_base == payload && vectors[0].iov_len == 1,
+                  "short and long gathered writes preserve caller buffers");
+}
+
+TEST(TcpBufferedRead, VectoredWrites) {
+  bycorf::test::RunOnWorker(CheckVectoredWrites);
+}
+
 bycorf::Task<absl::Status> CheckBlockedSendAbort(bycorf::Worker& worker) {
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair))
