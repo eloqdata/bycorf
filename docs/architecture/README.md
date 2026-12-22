@@ -35,7 +35,10 @@ worker before that coroutine uses its stream again.
 
 `bycorf::core`, `bycorf::bycorf`, and `bycorf::io` alias the core library;
 `bycorf::rpc` is a separate optional consumer of its public network primitives.
-`BYCORF_KERNEL_BYPASS=ON` includes DPDK networking and SPDK storage together.
+`BYCORF_KERNEL_BYPASS=ON` includes DPDK networking and SPDK storage together
+in `bycorf::core`. The `bycorf::kernel` target always excludes both. Each
+process uses one runtime throughout its dependency graph because the backend
+selection affects public worker layouts.
 Startup selection independently activates network and storage backends and
 remains fixed for the process lifetime. Both default to io_uring even in a
 bypass-capable build.

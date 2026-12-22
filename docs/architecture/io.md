@@ -25,7 +25,9 @@ lifecycles; see [RDMA ownership](rdma.md). Linux TCP uses
 provided-buffer multishot receives with a per-connection one-shot fallback.
 
 `BYCORF_KERNEL_BYPASS` is the single build option for DPDK networking and SPDK
-storage. It defaults to off; enabling it compiles and links both capabilities.
+storage in `bycorf::core`. It defaults to off. When enabled, applications
+that link `bycorf::kernel` use a separate build of the same runtime sources
+with both capabilities disabled. Otherwise the targets share one library.
 Applications select network and storage independently through
 `ConfigureIoBackends` before workers or storage initialization. The defaults are
 kernel networking and io_uring storage, even when both capabilities are linked.
