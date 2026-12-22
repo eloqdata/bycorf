@@ -159,7 +159,7 @@ set_target_properties(bycorf_liburing PROPERTIES
 )
 add_dependencies(bycorf_liburing bycorf_liburing_build)
 
-add_library(bycorf
+set(BYCORF_CORE_SOURCES
   src/io/io.cpp
   src/io/storage.cpp
   src/io/backend_options.cpp
@@ -175,24 +175,16 @@ add_library(bycorf
   src/net/tls.cpp
 )
 
-target_compile_definitions(bycorf PUBLIC
-  # Public headers and consumers must agree on the backend-dependent layouts.
-  # Export numeric capability switches, including zero when disabled.
-  BYCORF_KERNEL_BYPASS=$<BOOL:${BYCORF_KERNEL_BYPASS}>
-  BYCORF_ENABLE_RDMA=$<BOOL:${BYCORF_ENABLE_RDMA}>
-  BYCORF_ENABLE_CROSS_CORE_LATENCY_TRACE=$<BOOL:${BYCORF_ENABLE_CROSS_CORE_LATENCY_TRACE}>
-)
-
 # RDMA is an independent capability: do not discover its libraries when off.
 if (BYCORF_ENABLE_RDMA)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(BYCORF_IBVERBS REQUIRED IMPORTED_TARGET libibverbs)
   pkg_check_modules(BYCORF_RDMACM REQUIRED IMPORTED_TARGET librdmacm)
-  target_sources(bycorf PRIVATE src/io/rdma_memory.cpp src/rdma/rc.cpp
+  list(APPEND BYCORF_CORE_SOURCES src/io/rdma_memory.cpp src/rdma/rc.cpp
     src/rdma/rc_engine.cpp)
-  target_link_libraries(bycorf PUBLIC
-    PkgConfig::BYCORF_IBVERBS PkgConfig::BYCORF_RDMACM)
 endif()
+
+add_library(bycorf ${BYCORF_CORE_SOURCES})
 
 # Embedders use this list for attribution. Clear it even on a reconfigure
 # that disables bypass or selects system linkage.
@@ -369,38 +361,68 @@ add_library(bycorf::bycorf ALIAS bycorf)
 add_library(bycorf::core ALIAS bycorf)
 add_library(bycorf::io ALIAS bycorf)
 
-target_include_directories(bycorf
-  PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party  # vendored header-only spdlog
-)
-target_include_directories(bycorf SYSTEM PUBLIC
-  ${BYCORF_ABSEIL_SOURCE_DIR}
-)
+function(bycorf_configure_core target bypass)
+  # Worker and backend layouts differ. Reject graphs that pull both runtimes
+  # into one consumer, even through intermediate static libraries.
+  set_property(TARGET ${target} PROPERTY INTERFACE_BYCORF_KERNEL_BYPASS "${bypass}")
+  set_property(TARGET ${target} APPEND PROPERTY
+    COMPATIBLE_INTERFACE_BOOL BYCORF_KERNEL_BYPASS)
+  target_compile_definitions(${target} PUBLIC
+    # Public headers and consumers must agree on the backend-dependent layouts.
+    # Export numeric capability switches, including zero when disabled.
+    BYCORF_KERNEL_BYPASS=$<BOOL:${bypass}>
+    BYCORF_ENABLE_RDMA=$<BOOL:${BYCORF_ENABLE_RDMA}>
+    BYCORF_ENABLE_CROSS_CORE_LATENCY_TRACE=$<BOOL:${BYCORF_ENABLE_CROSS_CORE_LATENCY_TRACE}>
+  )
 
-target_compile_features(bycorf PUBLIC cxx_std_23)
-target_link_libraries(bycorf PUBLIC
-  bycorf_liburing
-  absl::base
-  absl::cleanup
-  absl::flat_hash_map
-  absl::status
-  absl::statusor
-)
-target_link_libraries(bycorf PRIVATE OpenSSL::SSL OpenSSL::Crypto absl::inlined_vector)
-
-# GCC lowers symmetric coroutine transfers to growing native calls unless
-# sibling-call optimization is enabled, including at -O0. Task is a public
-# header: consumers must compile their own coroutine bodies with this option.
-# Keep other Debug optimizations, assertions and debug information unchanged.
-target_compile_options(bycorf PUBLIC
-  $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-foptimize-sibling-calls>)
-
-if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-  target_compile_options(bycorf PRIVATE -Wall -Wextra -Wpedantic)
-  if (BYCORF_ENABLE_WERROR)
-    target_compile_options(bycorf PRIVATE -Werror)
+  if (BYCORF_ENABLE_RDMA)
+    target_link_libraries(${target} PUBLIC
+      PkgConfig::BYCORF_IBVERBS PkgConfig::BYCORF_RDMACM)
   endif()
+
+  target_include_directories(${target}
+    PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party  # vendored header-only spdlog
+  )
+  target_include_directories(${target} SYSTEM PUBLIC
+    ${BYCORF_ABSEIL_SOURCE_DIR}
+  )
+
+  target_compile_features(${target} PUBLIC cxx_std_23)
+  target_link_libraries(${target} PUBLIC
+    bycorf_liburing
+    absl::base
+    absl::cleanup
+    absl::flat_hash_map
+    absl::status
+    absl::statusor
+  )
+  target_link_libraries(${target} PRIVATE OpenSSL::SSL OpenSSL::Crypto absl::inlined_vector)
+
+  # GCC lowers symmetric coroutine transfers to growing native calls unless
+  # sibling-call optimization is enabled, including at -O0. Task is a public
+  # header: consumers must compile their own coroutine bodies with this option.
+  # Keep other Debug optimizations, assertions and debug information unchanged.
+  target_compile_options(${target} PUBLIC
+    $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-foptimize-sibling-calls>)
+
+  if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    if (BYCORF_ENABLE_WERROR)
+      target_compile_options(${target} PRIVATE -Werror)
+    endif()
+  endif()
+endfunction()
+
+bycorf_configure_core(bycorf "${BYCORF_KERNEL_BYPASS}")
+if (BYCORF_KERNEL_BYPASS)
+  # Build this second runtime only for consumers that explicitly request it.
+  add_library(bycorf_kernel EXCLUDE_FROM_ALL ${BYCORF_CORE_SOURCES})
+  bycorf_configure_core(bycorf_kernel OFF)
+  add_library(bycorf::kernel ALIAS bycorf_kernel)
+else()
+  add_library(bycorf::kernel ALIAS bycorf)
 endif()
 
 # Optional RPC framework (built on bycorf's public net primitives). Separate target
@@ -498,6 +520,15 @@ if (BYCORF_BUILD_TESTS)
     tests/backend_selection_test.cpp)
   target_link_libraries(bycorf_unit_tests PRIVATE bycorf::core GTest::gtest_main)
   bycorf_discover_tests(bycorf_unit_tests 30 "runtime;unit")
+
+  if (BYCORF_KERNEL_BYPASS)
+    # Exercise both implementations in separate processes in the same build.
+    add_executable(bycorf_kernel_tests tests/backend_selection_test.cpp)
+    target_link_libraries(bycorf_kernel_tests PRIVATE bycorf::kernel GTest::gtest_main)
+    set_property(TARGET bycorf_kernel_tests PROPERTY BYCORF_KERNEL_BYPASS OFF)
+    gtest_discover_tests(bycorf_kernel_tests TEST_PREFIX "bycorf_kernel_"
+      PROPERTIES TIMEOUT 30 LABELS runtime)
+  endif()
 
   # Inject failures only in this binary. Linker wrapping cannot intercept
   # allocation calls inside a prelinked shared library.

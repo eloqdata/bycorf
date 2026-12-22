@@ -453,6 +453,13 @@ target_link_libraries(my_server PRIVATE bycorf::core)
 Link `bycorf::rpc` instead when using RPC; it also links the core runtime.
 `bycorf::bycorf` and `bycorf::io` are aliases of `bycorf::core`.
 
+For a companion executable that uses only kernel TCP and io_uring, link
+`bycorf::kernel`. With bypass enabled this target builds a separate runtime
+on demand, exports `BYCORF_KERNEL_BYPASS=0` and omits DPDK, SPDK and the
+FreeBSD stack. With bypass disabled it aliases `bycorf::core`. Keep each
+executable and its libraries on one runtime because the worker layouts differ.
+The RDMA option applies independently to both targets.
+
 Standalone builds default `BYCORF_BUILD_TESTS` to `BUILD_TESTING`. As a
 subdirectory it defaults to off, leaving test registration to the parent.
 Parents that want Bycorf's regressions should enable CTest at their own root
