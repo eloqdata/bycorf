@@ -118,6 +118,13 @@ function(bycorf_static_dpdk_dependencies)
     list(APPEND archives "${BYCORF_${name}_ARCHIVE}")
     list(REMOVE_ITEM BYCORF_DPDK_SYSTEM_FLAGS "${name}" "-l${name}")
   endforeach()
+  if (providers)
+    # Some rdma-core .pc files also pass unrelated providers such as efa and
+    # mlx4. Linkers without --as-needed retain those DSOs, which pull shared
+    # libibverbs back in. Keep the policy local to DPDK's system flags.
+    set(BYCORF_DPDK_SYSTEM_FLAGS "-Wl,--push-state,--as-needed"
+        ${BYCORF_DPDK_SYSTEM_FLAGS} "-Wl,--pop-state")
+  endif()
   set(BYCORF_DPDK_STATIC_ARCHIVES "${archives}" CACHE INTERNAL
       "Static bypass system dependencies")
   # Providers and libibverbs can reference each other. Scan these archives

@@ -93,6 +93,7 @@ jobs:
             cc: clang-18
             cxx: clang++-18
             bypass: "ON"
+            azure: true
           - arch: arm64
             label: arm64
             runner: ubuntu-24.04-arm
@@ -114,6 +115,7 @@ jobs:
             cc: gcc-13
             cxx: g++-13
             bypass: "ON"
+            azure: true
     steps:
       - uses: actions/checkout@v7
         with:
@@ -138,7 +140,7 @@ jobs:
               autoconf automake libtool nasm help2man patch libnuma-dev uuid-dev
               libaio-dev libjson-c-dev libncurses-dev libkeyutils-dev pkg-config)
           fi
-          if [[ '${{ matrix.bypass }}' == ON && '${{ matrix.compiler }}' == gcc ]]; then
+          if [[ '${{ matrix.azure }}' == true ]]; then
             packages+=(libibverbs-dev libnl-3-dev libnl-route-3-dev)
           fi
           sudo apt-get install -y --no-install-recommends "${packages[@]}"
@@ -154,9 +156,9 @@ jobs:
             spdk_compilers=(-DBYCORF_SPDK_C_COMPILER=/usr/bin/gcc-13
               -DBYCORF_SPDK_CXX_COMPILER=/usr/bin/g++-13)
           fi
-          # Keep Clang on the virtual-only build without RDMA prerequisites.
+          # Exercise both the virtual-only and Azure driver sets with each compiler.
           drivers=()
-          if [[ '${{ matrix.bypass }}' == ON && '${{ matrix.compiler }}' == gcc ]]; then
+          if [[ '${{ matrix.azure }}' == true ]]; then
             drivers=(-DBYCORF_DPDK_DRIVERS=net/tap,net/ring,net/virtio,bus/vmbus,net/netvsc,bus/auxiliary,common/mlx5,net/mlx5,net/mana)
           fi
           cmake -S . -B build-ci -G Ninja \
@@ -175,11 +177,11 @@ jobs:
         if: matrix.bypass == 'ON'
         run: |
           binary=build-ci/bycorf_backend_startup_check
-          readelf -d "$binary" > build-ci/dynamic.txt
-          if grep -E 'Shared library: \[lib(numa|uuid|ibverbs|mana|mlx5|nl-3|nl-route-3)\.so' build-ci/dynamic.txt; then
+          ldd "$binary" > build-ci/dynamic.txt
+          if grep -E 'lib(numa|uuid|ibverbs|mana|mlx5|nl-3|nl-route-3)\.so' build-ci/dynamic.txt; then
             exit 1
           fi
-          if [[ '${{ matrix.compiler }}' == gcc ]]; then
+          if [[ '${{ matrix.azure }}' == true ]]; then
             # A missing PMD or a discarded registration object can otherwise
             # pass every hardware-free test.
             nm --defined-only "$binary" > build-ci/symbols.txt
@@ -196,7 +198,7 @@ jobs:
             --no-tests=error --output-on-failure \
             --output-junit build-ci/test-results/ctest.xml
       - name: Verify system linkage after reconfiguration
-        if: matrix.bypass == 'ON' && matrix.compiler == 'gcc'
+        if: matrix.azure
         run: |
           cmake -S . -B build-ci -DBYCORF_DPDK_STATIC_DEPS=OFF
           cmake --build build-ci --target bycorf_backend_startup_check
