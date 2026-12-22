@@ -23,6 +23,10 @@ library or F-Stack-derived host adaptation.
 
 ## Build
 
+For Ubuntu 24.04, the README lists [common build packages](../README.md#ubuntu-2404-prerequisites),
+[DPDK/SPDK dependencies](../README.md#optional-dpdk-and-spdk-backends) and
+[Azure driver packages](../README.md#azure-accelerated-networking).
+
 Prerequisites include GCC 13 or newer, Clang 18, CMake, Ninja, Meson, Python 3/pyelftools,
 pkg-config, GNU patch/binutils/awk, OpenSSL and NUMA/UUID development files,
 and DPDK/SPDK's normal build dependencies. Both AArch64 and x86-64
