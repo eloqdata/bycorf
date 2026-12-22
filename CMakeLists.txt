@@ -39,6 +39,8 @@ option(BYCORF_ENABLE_WERROR "Treat warnings as errors" OFF)
 option(BYCORF_KERNEL_BYPASS
   "Include DPDK networking and SPDK storage (selected independently at startup)"
   OFF)
+option(BYCORF_DPDK_STATIC_DEPS
+  "Link NUMA, UUID and selected DPDK verbs providers from static archives" ON)
 option(BYCORF_ENABLE_RDMA "Include RDMA facade and memory registration" OFF)
 option(BYCORF_ENABLE_CROSS_CORE_LATENCY_TRACE
   "Enable detailed cross-core queue and wake latency tracing" OFF)
@@ -192,6 +194,9 @@ if (BYCORF_ENABLE_RDMA)
     PkgConfig::BYCORF_IBVERBS PkgConfig::BYCORF_RDMACM)
 endif()
 
+# Embedders use this list for attribution. Clear it even on a reconfigure
+# that disables bypass or selects system linkage.
+set(BYCORF_DPDK_STATIC_ARCHIVES "" CACHE INTERNAL "Static bypass system dependencies")
 if (BYCORF_KERNEL_BYPASS)
   include(cmake/Dpdk.cmake)
   set(BYCORF_SPDK_SOURCE_DIR
@@ -303,6 +308,10 @@ if (BYCORF_KERNEL_BYPASS)
   list(FILTER BYCORF_DPDK_FLAGS INCLUDE REGEX "^-l:librte_.*\\.a$")
   list(FILTER BYCORF_DPDK_SYSTEM_FLAGS EXCLUDE REGEX "^(-l:?lib?rte_|-lrte_|-Wl,|-L)")
   list(APPEND BYCORF_SPDK_LINK_FLAGS ${BYCORF_DPDK_FLAGS})
+  list(APPEND BYCORF_DPDK_SYSTEM_FLAGS uuid numa)
+  if (BYCORF_DPDK_STATIC_DEPS)
+    bycorf_static_dpdk_dependencies()
+  endif()
   # spdk_nvme/spdk_env_dpdk do not propagate the ISA-L archives from
   # spdk_syslibs.pc. They provide CRC/XOR symbols used by libspdk_util, so
   # retain the non-`-l` archive entries without pulling OpenSSL and other
@@ -351,8 +360,6 @@ if (BYCORF_KERNEL_BYPASS)
     "-Wl,${OPENSSL_SSL_LIBRARY},${OPENSSL_CRYPTO_LIBRARY}"
     OpenSSL::SSL
     OpenSSL::Crypto
-    uuid
-    numa
     dl
     m
   )

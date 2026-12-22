@@ -118,7 +118,10 @@ workers register their existing native threads with EAL.
 SPDK and DPDK are direct, independently pinned Git submodules. SPDK is configured
 against the single DPDK installation selected by Bycorf; its nested DPDK is not
 part of the build. Static linking retains network and storage driver
-constructors without introducing another EAL instance.
+constructors without introducing another EAL instance. The MANA and mlx5
+drivers can bring their own statically registered verbs providers. When the
+independent RDMA backend is enabled, these drivers share the system verbs
+implementation with librdmacm so device enumeration uses one provider registry.
 
 The native FreeBSD source subset is copied into `third_party/freebsd` with
 upstream license notices, a revision, and file hashes. It is compiled with

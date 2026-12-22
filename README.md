@@ -175,6 +175,11 @@ CMake exports the numeric `BYCORF_KERNEL_BYPASS` macro to linked consumers:
 that requires the compiled DPDK/SPDK capabilities; use `DpdkNetworkEnabled()`
 and `SpdkStorageEnabled()` to check the independent runtime selections.
 
+Bypass builds link NUMA and UUID statically by default. The same policy covers
+the MANA and mlx5 userspace providers when those drivers are built and the
+independent RDMA backend is disabled. Set `BYCORF_DPDK_STATIC_DEPS=OFF` to
+use the system linker defaults for these dependencies.
+
 Follow the [DPDK/SPDK build and test guide](docs/dpdk-prototype.md) for its
 additional dependencies, virtual-device checks, physical-device configuration,
 and experimental compatibility limits.
