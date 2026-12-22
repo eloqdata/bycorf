@@ -40,6 +40,11 @@ The worker explicitly polls the shared ring, native network work, and polled
 storage, then bounded RDMA CQ work. It flushes native network output before submitting the shared ring.
 Network polling and flushing advance only DPDK work; storage polling advances
 only SPDK. Kernel TCP and storage progress through the worker's ring calls.
+On DPDK workers the flush skips the kernel entry when the submission queue
+is fully consumed and the ring flags report neither deferred task work nor
+completion overflow. The owner still checks the completion queue on each
+round, including directly posted MSG_RING wakes. A queued submission, a
+partial submission, or deferred kernel work keeps the normal enter path.
 Network adapters supply notification preparation, idle checks,
 deadlines, and cleanup to the [worker sleep protocol](runtime.md#sleep-and-wakeups).
 The worker enters the ring's blocking wait; adapters never block independently.
@@ -127,6 +132,10 @@ bridges, and worker-driven task dispatch; it does not embed a BSD scheduler.
 It targets AArch64 and x86-64 using private, target-specific headers. Per-CPU
 access uses worker TLS and distinct UMA offsets, including SMR reader state;
 native kernel register and physical-map assumptions do not cross the host ABI.
+Each owner keeps a bounded cache of primary mbuf storage between destructor
+and constructor calls. Cached storage counts toward the shared zone limit.
+At capacity another owner can claim idle storage without waiting for the
+caching worker to run.
 
 The prototype's kernel registries, VNETs, and EAL have process lifetime. It
 supports one runtime per process. Network I/O and descriptors stop on worker

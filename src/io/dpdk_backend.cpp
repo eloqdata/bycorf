@@ -24,6 +24,7 @@
 #include <rte_lcore.h>
 #include <rte_malloc.h>
 #include <rte_mbuf.h>
+#include <rte_prefetch.h>
 #include <rte_ring.h>
 #include <sys/random.h>
 #include <unistd.h>
@@ -32,6 +33,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -127,6 +129,9 @@ struct Fabric {
   std::string driver;
   // Populated before workers start, immutable throughout their lifetime.
   absl::flat_hash_map<std::uint16_t, std::vector<unsigned>> listener_workers;
+  // Configured all-worker listeners cannot be allocated as client ports.
+  // Mark them once so RSS can bypass the placement map on physical RX.
+  std::bitset<65536> rss_listeners;
   // A source port retains its owner through TIME_WAIT and is reused only by
   // that worker. Unused ephemeral ports still follow ordinary listener routing.
   // Zero = unused; worker + 1 = client stripe; UINT_MAX = listening port.
@@ -152,6 +157,7 @@ int Destination(const unsigned char* frame, std::size_t length,
   if (frame[23] == 1) return -2;  // ICMP errors can concern any local TCP flow.
   if (frame[23] != 6 || length < 14 + ihl + 20) return -1;
   const unsigned destination_port = Read16(frame + 16 + ihl);
+  if (fabric.rss_listeners[destination_port]) return static_cast<int>(rx_owner);
   const auto& placements = std::as_const(fabric.listener_workers);
   const auto placement = placements.find(destination_port);
   if (placement == placements.end()) {
@@ -448,6 +454,10 @@ class DpdkBackend::Impl {
     if (id < fabric.queues) {
       rte_mbuf* packets[kBurst];
       const unsigned n = rte_eth_rx_burst(fabric.port, id, packets, kBurst);
+      // Each route decision needs the Ethernet/IP/TCP headers. Start
+      // fetching the rest of the burst before entering the first TCP stack.
+      for (unsigned i = 1; i < n; ++i)
+        rte_prefetch0(rte_pktmbuf_mtod(packets[i], const void*));
       for (unsigned i = 0; i < n; ++i) Route(packets[i]);
       work |= n != 0;
     }
@@ -653,6 +663,11 @@ absl::Status DpdkBackend::PrepareRuntime(unsigned workers) {
     return absl::InvalidArgumentError(
         "BYCORF_DPDK_RX_STEERING must be hash or rss");
   fabric.rss_owner = steering && std::string_view(steering) == "rss";
+  fabric.rss_listeners.reset();
+  if (fabric.rss_owner) {
+    for (const auto& [port, placement] : fabric.listener_workers)
+      if (placement.size() == workers) fabric.rss_listeners.set(port);
+  }
   const char* address = std::getenv("BYCORF_DPDK_IP");
   const char* netmask = std::getenv("BYCORF_DPDK_NETMASK");
   const char* gateway = std::getenv("BYCORF_DPDK_GATEWAY");
@@ -737,9 +752,14 @@ absl::Status DpdkBackend::PrepareRuntime(unsigned workers) {
     fabric.lanes[i].rx =
         rte_ring_create(("bycorf_rx_" + std::to_string(i)).c_str(), kQueueSize,
                         SOCKET_ID_ANY, RING_F_SC_DEQ);
+    // Physical output maps worker id to id % queues. With a dedicated
+    // queue pair only its owner can produce TX. Local delivery and control
+    // fan-out still share the multi-producer RX rings.
+    const unsigned tx_flags =
+        RING_F_SC_DEQ | (fabric.queues == workers ? RING_F_SP_ENQ : 0);
     fabric.lanes[i].tx =
         rte_ring_create(("bycorf_tx_" + std::to_string(i)).c_str(), kQueueSize,
-                        SOCKET_ID_ANY, RING_F_SC_DEQ);
+                        SOCKET_ID_ANY, tx_flags);
     if (!fabric.lanes[i].rx || !fabric.lanes[i].tx) {
       StopPort();
       return DeviceError("forwarding rings", rte_errno);

@@ -15,11 +15,13 @@
  */
 
 #include <gtest/gtest.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
 #include <rte_ring.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -44,12 +46,95 @@ std::atomic<unsigned> configured{0};
 std::atomic<bool> injected{false};
 std::atomic<bool> race_done{false};
 std::atomic<unsigned> deadlines{0};
+thread_local unsigned kernel_submits = 0;
+
+void CheckIdleRing(bycorf::Worker& worker) {
+  struct Completion final : bycorf::IoCompletion {
+    void Complete(bycorf::Worker&, int result, unsigned) override {
+      EXPECT_EQ(result, -ETIME);
+      ++calls;
+    }
+    unsigned calls = 0;
+  } timer;
+  auto& backend = bycorf::WorkerWaitTestPeer::Kernel(worker);
+  const __kernel_timespec delay{.tv_sec = 0, .tv_nsec = 20000000};
+  ASSERT_TRUE(backend.SubmitTimeout(delay, &timer).ok());
+  const auto before = kernel_submits;
+  ASSERT_TRUE(backend.Submit().ok());
+  EXPECT_GT(kernel_submits, before);
+  // An outstanding timeout and the permanently armed eventfd must not
+  // require a kernel entry each round. Allow an unrelated wake to arrive.
+  const auto armed = kernel_submits;
+  for (unsigned i = 0; i < 256; ++i) {
+    backend.Poll();
+    EXPECT_TRUE(backend.Submit().ok());
+  }
+  EXPECT_LT(kernel_submits - armed, 256U);
+  // Keep the owner active. No blocking wait or further SQE drives expiry.
+  while (!timer.calls) {
+    EXPECT_TRUE(backend.Submit().ok());
+    backend.Poll();
+  }
+  EXPECT_EQ(timer.calls, 1U);
+
+  // A submitted multishot operation outlives the SQ entry. Drive two
+  // accepts with an empty SQ, then reap the target's terminal cancellation.
+  struct Accept final : bycorf::IoCompletion {
+    void Complete(bycorf::Worker&, int result, unsigned flags) override {
+      if (result >= 0) {
+        ++accepted;
+        close(result);
+        EXPECT_EQ(flags, bycorf::kCompletionMore);
+      } else {
+        EXPECT_EQ(result, -ECANCELED);
+      }
+      terminal = !(flags & bycorf::kCompletionMore);
+    }
+    unsigned accepted = 0;
+    bool terminal = false;
+  } accept;
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listener, 0);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  auto* addr = reinterpret_cast<sockaddr*>(&address);
+  socklen_t len = sizeof(address);
+  ASSERT_EQ(bind(listener, addr, len), 0);
+  ASSERT_EQ(getsockname(listener, addr, &len), 0);
+  ASSERT_EQ(listen(listener, 4), 0);
+  ASSERT_TRUE(backend.SubmitAcceptMultishot(listener, &accept).ok());
+  ASSERT_TRUE(backend.Submit().ok());
+  for (unsigned i = 1; i <= 2 && !accept.terminal; ++i) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(connect(fd, addr, len), 0);
+    while (accept.accepted < i && !accept.terminal) {
+      EXPECT_TRUE(backend.Submit().ok());
+      backend.Poll();
+    }
+    close(fd);
+  }
+  EXPECT_EQ(accept.accepted, 2U);
+  EXPECT_FALSE(accept.terminal);
+  if (!accept.terminal) {
+    EXPECT_TRUE(backend.SubmitCancel(&accept).ok());
+    while (!accept.terminal) {
+      EXPECT_TRUE(backend.Submit().ok());
+      backend.Poll();
+    }
+  }
+  close(listener);
+}
 
 void CheckWaitRace(bycorf::Worker& worker) {
   using Peer = bycorf::WorkerWaitTestPeer;
   using Phase = Peer::Phase;
-  if (scenario == "race-facade") {
-    bycorf::CheckNetworkRingIsolation(worker);
+  if (scenario == "race-facade" || scenario == "race-kernel") {
+    if (scenario == "race-kernel")
+      CheckIdleRing(worker);
+    else
+      bycorf::CheckNetworkRingIsolation(worker);
     injected = true;
     race_done.store(true, std::memory_order_release);
     return;
@@ -204,6 +289,12 @@ extern "C" int __wrap_rte_eth_dev_rx_intr_disable(uint16_t, uint16_t) {
   return 0;
 }
 
+extern "C" int __real_io_uring_submit_and_get_events(io_uring*);
+extern "C" int __wrap_io_uring_submit_and_get_events(io_uring* ring) {
+  ++kernel_submits;
+  return __real_io_uring_submit_and_get_events(ring);
+}
+
 extern "C" std::uint64_t __real_bycorf_bsd_deadline_ns();
 extern "C" std::uint64_t __wrap_bycorf_bsd_deadline_ns() {
   ++deadlines;
@@ -279,18 +370,17 @@ TEST_P(DpdkAdaptiveDeathTest, HandlesInterruptFailure) {
   ASSERT_EXIT(std::exit(RunScenario(selected)), testing::ExitedWithCode(0), "");
 }
 
-INSTANTIATE_TEST_SUITE_P(Scenarios, DpdkAdaptiveDeathTest,
-                         testing::Values("configure", "descriptor", "enable",
-                                         "disable", "poll", "runtime-enable",
-                                         "runtime-disable", "mlx5-empty",
-                                         "race-queue", "race-tx-queue",
-                                         "race-submit-queue", "race-mailbox",
-                                         "race-notification", "race-stop",
-                                         "race-deadline", "race-facade"),
-                         [](const testing::TestParamInfo<const char*>& info) {
-                           std::string name = info.param;
-                           for (auto& character : name)
-                             if (character == '-') character = '_';
-                           return name;
-                         });
+INSTANTIATE_TEST_SUITE_P(
+    Scenarios, DpdkAdaptiveDeathTest,
+    testing::Values("configure", "descriptor", "enable", "disable", "poll",
+                    "runtime-enable", "runtime-disable", "mlx5-empty",
+                    "race-queue", "race-tx-queue", "race-submit-queue",
+                    "race-mailbox", "race-notification", "race-stop",
+                    "race-kernel", "race-deadline", "race-facade"),
+    [](const testing::TestParamInfo<const char*>& info) {
+      std::string name = info.param;
+      for (auto& character : name)
+        if (character == '-') character = '_';
+      return name;
+    });
 }  // namespace

@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 
@@ -148,6 +149,9 @@ def main():
              "-include", str(include / "opt_global.h"),
              "-I" + str(port / "compat"), "-I" + str(port), "-I" + str(include),
              "-I" + str(kernel), "-I" + str(kernel / "contrib/ck/include")]
+    # Standalone port tests use the exact private compiler configuration,
+    # without exposing kernel headers or test hooks to the host library.
+    (output / "compile.rsp").write_text(shlex.join(flags[1:]) + "\n")
     # genoffset encodes offsetof as common-symbol sizes; -fno-common would
     # encode ordinary BSS addresses instead and silently generate wrong offsets.
     run(flags + ["-fcommon", "-MD", "-MF", str(output / "genoffset.o.d"),
