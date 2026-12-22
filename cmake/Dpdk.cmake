@@ -85,3 +85,44 @@ endif()
 if (NOT EXISTS "${BYCORF_DPDK_PREFIX}/lib/pkgconfig/libdpdk.pc")
   message(FATAL_ERROR "BYCORF_DPDK_PREFIX does not contain lib/pkgconfig/libdpdk.pc")
 endif()
+
+# Resolve system dependencies outside --whole-archive. The actual archive
+# list covers external prefixes and drivers that Meson skipped at configure
+# time. libibverbs.pc can list every installed provider in Libs.private.
+function(bycorf_static_dpdk_dependencies)
+  set(dependencies numa uuid)
+  set(providers)
+  # The independent RDMA facade uses the system librdmacm and its verbs
+  # instance. Do not mix it with a private copy or restrict its providers.
+  if (NOT BYCORF_ENABLE_RDMA AND "-libverbs" IN_LIST BYCORF_DPDK_SYSTEM_FLAGS)
+    if ("-l:librte_net_mana.a" IN_LIST BYCORF_DPDK_FLAGS)
+      list(APPEND providers mana)
+    endif()
+    if ("-l:librte_common_mlx5.a" IN_LIST BYCORF_DPDK_FLAGS)
+      list(APPEND providers mlx5)
+    endif()
+  endif()
+  if (providers)
+    list(APPEND dependencies ${providers} ibverbs nl-route-3 nl-3)
+    # Device enumeration may be the only consumer of the provider. Pull in
+    # each registration constructor even without a direct API reference.
+    foreach(provider IN LISTS providers)
+      target_link_options(bycorf INTERFACE "LINKER:-u,verbs_provider_${provider}")
+    endforeach()
+  endif()
+
+  set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+  set(archives)
+  foreach(name IN LISTS dependencies)
+    find_library(BYCORF_${name}_ARCHIVE NAMES ${name} REQUIRED)
+    list(APPEND archives "${BYCORF_${name}_ARCHIVE}")
+    list(REMOVE_ITEM BYCORF_DPDK_SYSTEM_FLAGS "${name}" "-l${name}")
+  endforeach()
+  set(BYCORF_DPDK_STATIC_ARCHIVES "${archives}" CACHE INTERNAL
+      "Static bypass system dependencies")
+  # Providers and libibverbs can reference each other. Scan these archives
+  # together before the remaining system libraries can satisfy their symbols.
+  set(BYCORF_DPDK_SYSTEM_FLAGS
+      "-Wl,--start-group" ${archives} "-Wl,--end-group"
+      ${BYCORF_DPDK_SYSTEM_FLAGS} PARENT_SCOPE)
+endfunction()

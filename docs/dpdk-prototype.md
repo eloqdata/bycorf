@@ -69,6 +69,31 @@ serially and keep each executable's dependency provenance. When changing
 compilers, use a fresh CMake build directory and clean and reconfigure SPDK
 with the new `CC`/`CXX`; its source-tree build is shared across build directories.
 
+### Static system libraries
+
+`BYCORF_DPDK_STATIC_DEPS` defaults to `ON` and only affects bypass builds.
+The default virtual drivers require the NUMA and UUID archives
+(`libnuma-dev` and `uuid-dev` on Ubuntu). Selecting MANA or mlx5 also needs
+the corresponding rdma-core provider, libibverbs and libnl archives
+(`libibverbs-dev`, `libnl-route-3-dev` and `libnl-3-dev` on Ubuntu).
+To add NetVSC, MANA and mlx5 to the virtual drivers, pass the following
+option to CMake.
+
+```sh
+-DBYCORF_DPDK_DRIVERS=net/tap,net/ring,net/virtio,bus/vmbus,net/netvsc,bus/auxiliary,common/mlx5,net/mlx5,net/mana
+```
+
+Bycorf inspects the linked drivers in the selected DPDK installation, including
+external prefixes. Meson can omit requested drivers when prerequisites are
+missing. The `BYCORF_DPDK_STATIC_ARCHIVES` CMake cache entry lists the selected
+system archives for downstream packaging. A missing required archive fails
+configuration. Use `-DBYCORF_DPDK_STATIC_DEPS=OFF` for system linkage.
+OpenSSL follows its own build settings. With `BYCORF_ENABLE_RDMA=ON`, DPDK
+shares system libibverbs with librdmacm, while NUMA and UUID still follow
+the static dependency option.
+
+### Compiler and runtime selection
+
 Bycorf imports DPDK's non-include compiler flags from `libdpdk.pc`, including
 the CPU features needed by its inline headers. A non-IPO build does not need
 an extra manually supplied SSSE3 flag on x86.
