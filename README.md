@@ -26,6 +26,8 @@ connections, and asynchronous I/O; applications provide services above
 
 - [Name](#name)
 - [Build and test](#build-and-test)
+  - [DPDK networking and SPDK storage](#optional-dpdk-and-spdk-backends)
+  - [Azure accelerated networking](#azure-accelerated-networking)
 - [Optional RDMA connections and registration](#optional-rdma-connections-and-registration)
 - [Run the examples](#run-the-examples)
 - [Use Bycorf in a CMake project](#use-bycorf-in-a-cmake-project)
@@ -46,35 +48,47 @@ Clang 18 and GCC 13 in Debug mode on Ubuntu 24.04, natively on AMD64 and
 ARM64. Both compilers run the bounded-stack Task regression and the full
 software regression suite.
 
-On Ubuntu 24.04, install the build tools:
+### Ubuntu 24.04 prerequisites
+
+Start with these packages for every build. The commands use GCC 13 on AMD64
+and ARM64.
 
 ```bash
 sudo apt-get update
 sudo apt-get install --no-install-recommends \
-  git build-essential gcc-13 g++-13 cmake ninja-build libssl-dev
+  git ca-certificates build-essential gcc-13 g++-13 cmake ninja-build libssl-dev
 ```
 
-For a new standalone checkout:
+Clone Bycorf for a standalone build.
 
 ```bash
 git clone https://github.com/eloqdata/bycorf.git bycorf
 cd bycorf
 ```
 
-Run the following commands from the Bycorf repository root, including when
-Bycorf is checked out as another project's submodule. Only Abseil and liburing
-need initialization for the default build:
+Run the remaining commands from the Bycorf repository root, including when
+Bycorf is a submodule. All builds use the pinned Abseil and liburing sources.
 
 ```bash
 git submodule update --init --depth 1 third_party/abseil third_party/liburing
-cmake -S . -B build -G Ninja \
-  -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 \
-  -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON \
-  -DBYCORF_KERNEL_BYPASS=OFF
+```
+
+For optional backends, continue with the extra packages and build commands
+for [DPDK/SPDK](#optional-dpdk-and-spdk-backends),
+[Azure network drivers](#azure-accelerated-networking)
+or [RDMA connections](#optional-rdma-connections-and-registration).
+The default build needs only the prerequisites above.
+
+### Default TCP and io_uring build
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
+Try the [TCP echo server](#tcp-echo) to verify a request and reply.
 Use `-DCMAKE_BUILD_TYPE=Release` in a separate build directory for performance
 measurements. A Debug build is the default development and CI workflow above.
 
@@ -148,7 +162,7 @@ binding. It still requires working io_uring and the normal runtime memlock
 allowance. Run it alone with:
 
 ```bash
-ctest --test-dir build -R '^bycorf_SpdkBackpressureDeathTest\.' --output-on-failure
+ctest --test-dir build-dpdk -R '^bycorf_SpdkBackpressureDeathTest\.' --output-on-failure
 ```
 
 `bycorf_spdk_backpressure_check` is a separate read-only hardware check. It is
@@ -165,10 +179,35 @@ ctest --test-dir build --output-on-failure --no-tests=error
 
 ### Optional DPDK and SPDK backends
 
-`BYCORF_KERNEL_BYPASS` defaults to `OFF`. Setting it to `ON` compiles DPDK
-networking and SPDK storage together. Applications select them independently
-with `ConfigureIoBackends` before runtime or storage initialization; kernel
-networking and io_uring storage remain the startup defaults.
+After the [common prerequisites](#ubuntu-2404-prerequisites), install the
+additional build tools and initialize DPDK, SPDK and its ISA-L dependencies.
+The private FreeBSD stack uses Clang 18 even when GCC builds the application.
+SPDK uses Bycorf's DPDK checkout.
+
+```bash
+sudo apt-get install --no-install-recommends \
+  clang-18 meson pkg-config python3-pyelftools python3-dev python3-jinja2 python3-tabulate \
+  autoconf automake libtool nasm help2man patch libnuma-dev uuid-dev \
+  libaio-dev libjson-c-dev libncurses-dev libkeyutils-dev
+git submodule update --init --depth 1 third_party/dpdk third_party/spdk
+git -C third_party/spdk submodule update --init --depth 1 isa-l isa-l-crypto
+```
+
+For Azure, skip ahead to the [Azure build](#azure-accelerated-networking).
+For the default TAP, ring and virtio drivers, build and test with these commands.
+
+```bash
+cmake -S . -B build-dpdk -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 \
+  -DBYCORF_KERNEL_BYPASS=ON
+cmake --build build-dpdk --parallel
+ctest --test-dir build-dpdk --output-on-failure --no-tests=error
+```
+
+`BYCORF_KERNEL_BYPASS` defaults to `OFF`. Enabling it builds DPDK networking
+and SPDK storage together.
+Applications select them independently with `ConfigureIoBackends` before
+initialization. Kernel TCP and io_uring remain the startup defaults.
 
 CMake exports the numeric `BYCORF_KERNEL_BYPASS` macro to linked consumers:
 `1` when enabled and `0` otherwise. Use `#if BYCORF_KERNEL_BYPASS` for code
@@ -178,21 +217,57 @@ and `SpdkStorageEnabled()` to check the independent runtime selections.
 Bypass builds link NUMA and UUID statically by default. The same policy covers
 the MANA and mlx5 userspace providers when those drivers are built and the
 independent RDMA backend is disabled. Set `BYCORF_DPDK_STATIC_DEPS=OFF` to
-use the system linker defaults for these dependencies.
+use the system linker defaults for these dependencies. These development
+packages belong on the build host. Check the final executable with `ldd` for
+the shared libraries its deployment host needs, including OpenSSL when
+linked dynamically.
 
-Follow the [DPDK/SPDK build and test guide](docs/dpdk-prototype.md) for its
-additional dependencies, virtual-device checks, physical-device configuration,
-and experimental compatibility limits.
+See the [DPDK/SPDK guide](docs/dpdk-prototype.md) for virtual-device tests,
+device configuration and backend selection.
+
+### Azure accelerated networking
+
+Complete the [common prerequisites](#ubuntu-2404-prerequisites) and the
+[DPDK/SPDK package and submodule setup](#optional-dpdk-and-spdk-backends)
+first. Install the userspace development libraries before configuring CMake.
+The following driver list adds NetVSC, MANA and mlx5 to the virtual drivers.
+It does not require `BYCORF_ENABLE_RDMA`.
+
+```bash
+sudo apt-get install --no-install-recommends libibverbs-dev libnl-3-dev libnl-route-3-dev
+cmake -S . -B build-azure -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 \
+  -DBYCORF_KERNEL_BYPASS=ON \
+  -DBYCORF_DPDK_DRIVERS=net/tap,net/ring,net/virtio,bus/vmbus,net/netvsc,bus/auxiliary,common/mlx5,net/mlx5,net/mana
+cmake --build build-azure --parallel
+ctest --test-dir build-azure --output-on-failure --no-tests=error
+```
+
+Meson can skip drivers when build dependencies are missing. Check for all
+five symbols in the unstripped example, one for each driver and each
+verbs provider.
+
+```bash
+nm --defined-only build-azure/bycorf_backend_startup_check | \
+  grep -E ' (net_netvsc_pmd_info|net_mana_pmd_info|mlx5_eth_pmd_info|verbs_provider_mana|verbs_provider_mlx5)$'
+```
+
+The software tests run without Azure hardware. On a VM, the accelerated
+interface still needs matching kernel drivers and device access. Keep the
+management interface on Linux TCP and follow the
+[device setup guide](docs/dpdk-prototype.md#configuration) before starting DPDK.
 
 ## Optional RDMA connections and registration
 
 `BYCORF_ENABLE_RDMA` enables the private worker facade, RC connection API and
 explicit memory registration. It defaults to off and is independent of
-`BYCORF_KERNEL_BYPASS`; enabling it requires libibverbs and librdmacm development
-packages, without DPDK/SPDK. On Ubuntu:
+`BYCORF_KERNEL_BYPASS`. For RDMA alone, start with the
+[common prerequisites](#ubuntu-2404-prerequisites) and install the verbs and
+RDMA connection manager development packages. When both backends are enabled,
+DPDK shares the system libibverbs with librdmacm.
 
 ```bash
-sudo apt-get install --no-install-recommends libibverbs-dev librdmacm-dev
+sudo apt-get install --no-install-recommends pkg-config libibverbs-dev librdmacm-dev
 cmake -S . -B build-rdma -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBYCORF_ENABLE_RDMA=ON
 cmake --build build-rdma --parallel
 ctest --test-dir build-rdma -R '^bycorf_(RdmaMemory|RcLoopFake)\.' --output-on-failure
@@ -311,14 +386,25 @@ The default build enables `BYCORF_BUILD_EXAMPLES`. If it was disabled, set
 
 ### TCP echo
 
-Start a single-worker server:
+Start the default single-worker server on `127.0.0.1:8080`.
 
 ```bash
-./build/bycorf_echo 127.0.0.1 8080 1
+./build/bycorf_echo
 ```
 
-The first three arguments are the bind address, port, and worker count. The
-server echoes bytes received from any TCP client. Stop it with Ctrl-C.
+In a second Bash terminal, send a line and check that the server returns
+`hello`.
+
+```bash
+exec 3<>/dev/tcp/127.0.0.1/8080
+printf 'hello\n' >&3
+read -r -t 5 reply <&3
+printf '%s\n' "$reply"
+exec 3>&-
+```
+
+The server accepts the bind address, port and worker count as optional
+positional arguments. Stop it with Ctrl-C.
 Workers pin to CPUs in the process's allowed affinity mask by default, so
 choose a worker count no larger than the number of allowed CPUs.
 
