@@ -50,6 +50,10 @@ class CoroutineFramePool {
   CoroutineFramePool& operator=(const CoroutineFramePool&) = delete;
   ~CoroutineFramePool();
 
+  // Best-effort, owner-thread startup hint. Leaves an unused pool lazy and
+  // preserves every existing frame, including roots queued before Run().
+  void Prefault() noexcept;
+
   // A hit only changes the local list. The range stays reserved in TLSF
   // until a different size needs the space.
   void* Allocate(std::size_t requested) {

@@ -138,6 +138,27 @@ TEST(CoroutineFramePool, BurstsCanReuseMoreThan64FramesOfOneSize) {
   for (auto* frame : frames) pool.Release(frame, 1912);
 }
 
+TEST(CoroutineFramePool, PrefaultPreservesQueuedRootsAndCachedBlocks) {
+  bycorf::detail::CoroutineFramePool pool;
+  pool.Prefault();
+  constexpr std::size_t bytes = 128 * 1024 + 17;
+  auto* root = static_cast<unsigned char*>(pool.Allocate(bytes));
+  std::memset(root, 0xab, bytes);
+  void* first = pool.Allocate(512);
+  void* second = pool.Allocate(512);
+  pool.Release(first, 512);
+  pool.Release(second, 512);
+
+  pool.Prefault();
+  pool.Prefault();
+  for (std::size_t i = 0; i < bytes; ++i) ASSERT_EQ(root[i], 0xab);
+  EXPECT_EQ(pool.Allocate(512), second);
+  EXPECT_EQ(pool.Allocate(512), first);
+  pool.Release(first, 512);
+  pool.Release(second, 512);
+  pool.Release(root, bytes);
+}
+
 TEST(CoroutineFramePool, CreatorReusesRemoteReturns) {
   bycorf::detail::CoroutineFramePool creator;
   bycorf::detail::CoroutineFramePool receiver;

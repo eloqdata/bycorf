@@ -16,6 +16,9 @@
 
 #include "bycorf/runtime/coroutine_frame_pool.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -85,6 +88,23 @@ struct CoroutineFramePool::Arena {
 
 CoroutineFramePool::~CoroutineFramePool() {
   if (arena_) arena_->Detach(live_);
+}
+
+void CoroutineFramePool::Prefault() noexcept {
+#ifdef MADV_POPULATE_WRITE
+  if (!arena_) return;
+  // Service roots may already occupy any part of the arena. Ask the kernel
+  // for writable mappings without storing into live frames or free lists.
+  // This shifts first-touch cost to startup at the expense of idle RSS.
+  const auto page_size = ::sysconf(_SC_PAGESIZE);
+  if (page_size <= 0) return;
+  const auto start = reinterpret_cast<std::uintptr_t>(arena_->storage);
+  const auto prefix = start % static_cast<std::size_t>(page_size);
+  // Older kernels, unavailable memory and partial population all leave the
+  // original mapping usable. Remaining pages fault in normally on demand.
+  (void)::madvise(reinterpret_cast<void*>(start - prefix), kBytes + prefix,
+                  MADV_POPULATE_WRITE);
+#endif
 }
 
 void CoroutineFramePool::ReleaseCold(Block* block,
