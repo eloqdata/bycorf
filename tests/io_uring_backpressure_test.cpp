@@ -29,6 +29,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <string>
+#include <string_view>
 
 #include "bycorf/io/io_uring_backend.h"
 #include "bycorf/runtime/worker.h"
@@ -68,6 +70,20 @@ void Drain(Backend& backend, Predicate done) {
     ASSERT_TRUE(status.ok() || absl::IsUnavailable(status));
     backend.Poll();
   }
+}
+
+TEST(IoUringBackpressure, SetupErrorNamesTheKernelAndTheRingSize) {
+  // More entries than any kernel accepts fail with EINVAL, as do setup flags
+  // that an old kernel does not know. The message has to help in both cases.
+  bycorf::Worker worker;
+  bycorf::IoUringBackend backend;
+  const auto status = backend.Init(
+      {.ring_entries_ = 1u << 20, .recv_buffer_count_ = 0}, &worker, -1);
+  EXPECT_TRUE(absl::IsFailedPrecondition(status)) << status;
+  EXPECT_NE(status.message().find("Linux 6.1"), std::string::npos) << status;
+  EXPECT_NE(status.message().find("ring_entries_, which is 1048576"),
+            std::string::npos)
+      << status;
 }
 
 TEST(IoUringBackpressure, AbsoluteDeadlinesSurviveDeferredSubmission) {
