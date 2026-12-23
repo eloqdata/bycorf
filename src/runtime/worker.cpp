@@ -32,6 +32,7 @@
 #include "absl/cleanup/cleanup.h"
 #include "bycorf/net/connection_stats.h"
 #include "bycorf/net/socket_ops.h"
+#include "bycorf/runtime/coroutine_frame_pool.h"
 #include "bycorf/runtime/cycle_clock.h"
 #if defined(__x86_64__)
 #include "absl/base/internal/sysinfo.h"
@@ -1265,6 +1266,7 @@ bool Worker::RunOnce(bool wait_for_completion) {
 
 void Worker::Run() {
   SetThisWorker(id_, cross_core_, this);
+  detail::g_coroutine_frame_pool.Prefault();
   // Runtime may request stop while the owner thread is still initializing.
   // These flags belong to the worker lifetime; clearing them here loses that
   // request after Runtime has already closed its foreign notification ingress.

@@ -50,6 +50,15 @@ frame through registration and initial enqueue. Failure during either step
 removes any partial registration and destroys the frame before the exception
 propagates.
 
+Frame storage follows the creating thread even when another worker destroys
+the task. Each thread lazily acquires an arena shared by all frame sizes.
+At loop startup the worker asks the kernel to prefault its existing arena
+for writes. This best-effort step preserves queued frames and leaves unused
+pools lazy. Only the creator manages its ranges and local free lists. Other threads
+publish returns to that arena. On thread exit, outstanding frames keep the
+arena alive until the last return. Oversized frames and allocation misses
+can use the heap, so arena capacity does not bound all in-flight tasks.
+
 ## Sleep and wakeups
 
 With `busy_loop_` enabled, an idle worker starts another scheduler round
