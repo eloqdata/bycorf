@@ -20,7 +20,6 @@
 #include <array>
 #include <bit>
 #include <cstddef>
-#include <cstdint>
 #include <new>
 
 namespace bycorf::detail {
@@ -45,62 +44,52 @@ class CoroutineFramePool {
     }
   }
 
+  // The size class covers the entire allocation. An always-live prefix would
+  // push power-of-two requests into a larger allocator bin.
   void* Allocate(std::size_t requested) {
     const std::size_t class_index = ClassIndex(requested);
-    Block* block = nullptr;
-    if (class_index < kClassCount) {
-      block = free_[class_index];
-      if (block != nullptr) {
-        free_[class_index] = block->next_;
-        --count_[class_index];
-        cached_bytes_ -= ClassBytes(class_index);
-      } else {
-        block = static_cast<Block*>(
-            ::operator new(sizeof(Block) + ClassBytes(class_index)));
-      }
-      block->class_index_ = static_cast<std::uint16_t>(class_index);
-    } else {
-      block = static_cast<Block*>(::operator new(sizeof(Block) + requested));
-      block->class_index_ = kUncachedClass;
-    }
-    block->next_ = nullptr;
-    return block + 1;
+    if (class_index >= kClassCount) return ::operator new(requested);
+
+    Block* block = free_[class_index];
+    if (block == nullptr) return ::operator new(ClassBytes(class_index));
+    free_[class_index] = block->next_;
+    --count_[class_index];
+    cached_bytes_ -= ClassBytes(class_index);
+    return block;
   }
 
-  void Release(void* frame) noexcept {
-    if (frame == nullptr) {
-      return;
-    }
-    Block* block = static_cast<Block*>(frame) - 1;
-    const std::size_t class_index = block->class_index_;
+  // The coroutine's sized delete supplies the original allocation request,
+  // even when a different worker destroys the frame.
+  void Release(void* frame, std::size_t requested) noexcept {
+    if (frame == nullptr) return;
+    const std::size_t class_index = ClassIndex(requested);
     if (class_index >= kClassCount) {
-      ::operator delete(block);
+      ::operator delete(frame);
       return;
     }
 
     const std::size_t bytes = ClassBytes(class_index);
     if (count_[class_index] >= kMaxFramesPerClass ||
         cached_bytes_ + bytes > kMaxCachedBytes) {
-      ::operator delete(block);
+      ::operator delete(frame);
       return;
     }
-    block->next_ = free_[class_index];
-    free_[class_index] = block;
+    // Only a dead frame may be reused as a freelist node.
+    free_[class_index] = ::new (frame) Block{free_[class_index]};
     ++count_[class_index];
     cached_bytes_ += bytes;
   }
 
  private:
-  struct alignas(std::max_align_t) Block {
-    Block* next_ = nullptr;
-    std::uint16_t class_index_ = 0;
+  struct Block {
+    Block* next_;
   };
 
   static constexpr std::size_t kMinClassBytes = 64;
   static constexpr std::size_t kClassCount = 11;
   static constexpr std::size_t kMaxFramesPerClass = 64;
   static constexpr std::size_t kMaxCachedBytes = 4 * 1024 * 1024;
-  static constexpr std::uint16_t kUncachedClass = UINT16_MAX;
+  static_assert(sizeof(Block) <= kMinClassBytes);
 
   static std::size_t ClassBytes(std::size_t class_index) noexcept {
     return kMinClassBytes << class_index;
@@ -138,7 +127,7 @@ inline void* AllocateCoroutineFrame(std::size_t size) {
   return ::operator new(size);
 }
 
-inline void ReleaseCoroutineFrame(void* frame) noexcept {
+inline void ReleaseCoroutineFrame(void* frame, std::size_t) noexcept {
   ::operator delete(frame);
 }
 #else
@@ -146,8 +135,8 @@ inline void* AllocateCoroutineFrame(std::size_t size) {
   return g_coroutine_frame_pool.Allocate(size);
 }
 
-inline void ReleaseCoroutineFrame(void* frame) noexcept {
-  g_coroutine_frame_pool.Release(frame);
+inline void ReleaseCoroutineFrame(void* frame, std::size_t size) noexcept {
+  g_coroutine_frame_pool.Release(frame, size);
 }
 #endif
 

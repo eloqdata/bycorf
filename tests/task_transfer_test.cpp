@@ -15,6 +15,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -99,6 +100,32 @@ class TaskTransfer : public testing::Test {
     bycorf::MutableCurrentTaskClass() = bycorf::TaskClass::kForeground;
   }
 };
+
+TEST(CoroutineFramePool, ReusesEntireClassAcrossDestroyingPools) {
+  bycorf::detail::CoroutineFramePool creator;
+  bycorf::detail::CoroutineFramePool owner;
+  owner.Release(nullptr, 0);
+
+  for (std::size_t bytes = 64; bytes <= 65536; bytes *= 2) {
+    const std::size_t first = bytes / 2 + 1;
+    void* frame = creator.Allocate(first);
+    EXPECT_EQ(
+        reinterpret_cast<std::uintptr_t>(frame) % alignof(std::max_align_t),
+        0u);
+    // A live frame may overwrite its first word. Release must recover the
+    // class from the size alone, even in a different worker's pool.
+    std::memset(frame, 0xab, first);
+    owner.Release(frame, first);
+    void* reused = owner.Allocate(bytes);
+    EXPECT_EQ(reused, frame);
+    std::memset(reused, 0xcd, bytes);
+    owner.Release(reused, bytes);
+  }
+
+  void* large = creator.Allocate(65537);
+  std::memset(large, 0xef, 65537);
+  owner.Release(large, 65537);
+}
 
 TEST_F(TaskTransfer, SequentialAwaitsBoundNativeStack) {
   EXPECT_TRUE(RunTask(Sequential(100000), 4999950000ULL));
