@@ -181,6 +181,8 @@ class IoUringBackend {
     io_uring_buf_ring* ring_ = nullptr;
     std::vector<std::byte> storage_;
     unsigned entries_ = 0;
+    // Buffers not held by a connection, as far as reaped completions show.
+    unsigned available_ = 0;
     unsigned buffer_size_ = 0;
     int mask_ = 0;
   };
