@@ -18,95 +18,92 @@
 #define BYCORF_RUNTIME_COROUTINE_FRAME_POOL_H_
 
 #include <array>
-#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <new>
 
 namespace bycorf::detail {
 
-// Coroutine frames are allocated and released on runtime threads at a high
-// rate. Cache freed frames on the thread that destroys them. This remains safe
-// when a frame is created on one worker and destroyed on another, and avoids a
-// synchronized global freelist.
+// The frame payload belongs to the creating thread's arena until returned,
+// even when another worker destroys the Task after the creator has exited.
 class CoroutineFramePool {
+  struct Arena;
+  struct alignas(std::max_align_t) Block {
+    union {
+      Arena* owner;
+      std::uint32_t remote_units;
+    };
+    Block* next;
+  };
+
+  static constexpr std::size_t kBytes = 4 * 1024 * 1024;
+  static constexpr std::size_t kUnit = 128;
+  static constexpr unsigned kClasses = 64;
+  static_assert(kUnit % alignof(Block) == 0);
+  static constexpr std::uint32_t Units(std::size_t bytes) noexcept {
+    return (bytes + sizeof(Block) + kUnit - 1) / kUnit;
+  }
+
  public:
   CoroutineFramePool() = default;
   CoroutineFramePool(const CoroutineFramePool&) = delete;
   CoroutineFramePool& operator=(const CoroutineFramePool&) = delete;
+  ~CoroutineFramePool();
 
-  ~CoroutineFramePool() {
-    for (Block* head : free_) {
-      while (head != nullptr) {
-        Block* next = head->next_;
-        ::operator delete(head);
-        head = next;
-      }
-    }
-  }
-
-  // The size class covers the entire allocation. An always-live prefix would
-  // push power-of-two requests into a larger allocator bin.
+  // A hit only changes the local list. The range stays reserved in TLSF
+  // until a different size needs the space.
   void* Allocate(std::size_t requested) {
-    const std::size_t class_index = ClassIndex(requested);
-    if (class_index >= kClassCount) return ::operator new(requested);
-
-    Block* block = free_[class_index];
-    if (block == nullptr) return ::operator new(ClassBytes(class_index));
-    free_[class_index] = block->next_;
-    --count_[class_index];
-    cached_bytes_ -= ClassBytes(class_index);
-    return block;
+    if (requested > kBytes - sizeof(Block)) [[unlikely]]
+      return ::operator new(requested);
+    const auto units = Units(requested);
+    if (units <= kClasses && recent_[units - 1]) [[likely]] {
+      ++live_;
+      return Pop(units) + 1;
+    }
+    return AllocateCold(requested, units);
   }
 
-  // The coroutine's sized delete supplies the original allocation request,
-  // even when a different worker destroys the frame.
+  // Sized delete supplies the original request. Only a remote release has
+  // to save the size for a later drain by the arena owner.
   void Release(void* frame, std::size_t requested) noexcept {
-    if (frame == nullptr) return;
-    const std::size_t class_index = ClassIndex(requested);
-    if (class_index >= kClassCount) {
+    if (!frame || requested > kBytes - sizeof(Block)) [[unlikely]] {
       ::operator delete(frame);
       return;
     }
-
-    const std::size_t bytes = ClassBytes(class_index);
-    if (count_[class_index] >= kMaxFramesPerClass ||
-        cached_bytes_ + bytes > kMaxCachedBytes) {
-      ::operator delete(frame);
+    auto* block = static_cast<Block*>(frame) - 1;
+    const auto units = Units(requested);
+    if (block->owner == arena_ && arena_ && units <= kClasses) [[likely]] {
+      Push(block, units);
       return;
     }
-    // Only a dead frame may be reused as a freelist node.
-    free_[class_index] = ::new (frame) Block{free_[class_index]};
-    ++count_[class_index];
-    cached_bytes_ += bytes;
+    ReleaseCold(block, units);
   }
 
  private:
-  struct Block {
-    Block* next_;
-  };
-
-  static constexpr std::size_t kMinClassBytes = 64;
-  static constexpr std::size_t kClassCount = 11;
-  static constexpr std::size_t kMaxFramesPerClass = 64;
-  static constexpr std::size_t kMaxCachedBytes = 4 * 1024 * 1024;
-  static_assert(sizeof(Block) <= kMinClassBytes);
-
-  static std::size_t ClassBytes(std::size_t class_index) noexcept {
-    return kMinClassBytes << class_index;
+  void Push(Block* block, std::uint32_t units) noexcept {
+    --live_;
+    auto*& head = recent_[units - 1];
+    block->next = head;
+    head = block;
+    nonempty_ |= std::uint64_t{1} << (units - 1);
   }
 
-  static std::size_t ClassIndex(std::size_t requested) noexcept {
-    if (requested <= kMinClassBytes) return 0;
-    // Classes are consecutive powers of two. bit_width maps requested bytes
-    // to the same ceiling class without a comparison loop on every coroutine
-    // allocation; values above the largest class naturally return kClassCount
-    // or greater and follow the uncached path.
-    return std::bit_width(requested - 1) - std::bit_width(kMinClassBytes - 1);
+  Block* Pop(std::uint32_t units) noexcept {
+    auto*& head = recent_[units - 1];
+    auto* block = head;
+    head = block->next;
+    if (!head) nonempty_ &= ~(std::uint64_t{1} << (units - 1));
+    return block;
   }
 
-  std::array<Block*, kClassCount> free_{};
-  std::array<std::size_t, kClassCount> count_{};
-  std::size_t cached_bytes_ = 0;
+  void* AllocateCold(std::size_t requested, std::uint32_t units);
+  void ReleaseCold(Block* block, std::uint32_t units) noexcept;
+  void Drain() noexcept;
+
+  Arena* arena_ = nullptr;
+  std::uint32_t live_ = 0;
+  std::uint64_t nonempty_ = 0;
+  std::array<Block*, kClasses> recent_{};
 };
 
 inline thread_local CoroutineFramePool g_coroutine_frame_pool;

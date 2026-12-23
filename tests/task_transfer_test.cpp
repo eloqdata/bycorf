@@ -15,14 +15,17 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "bycorf/base/tlsf_range_allocator.h"
 #include "bycorf/runtime/task.h"
 
 namespace {
@@ -101,30 +104,118 @@ class TaskTransfer : public testing::Test {
   }
 };
 
-TEST(CoroutineFramePool, ReusesEntireClassAcrossDestroyingPools) {
-  bycorf::detail::CoroutineFramePool creator;
-  bycorf::detail::CoroutineFramePool owner;
-  owner.Release(nullptr, 0);
+TEST(TlsfRangeAllocator, SplitAndCoalesceAcrossBitmapBoundaries) {
+  bycorf::TlsfRangeAllocator ranges;
+  std::vector<bycorf::TlsfRangeAllocator::Metadata> metadata(4096);
+  ASSERT_TRUE(ranges.Init(metadata));
+  EXPECT_FALSE(ranges.Allocate(0));
+  for (auto size : {1u, 31u, 32u, 33u, 63u, 64u, 65u, 1023u, 1024u}) {
+    auto left = ranges.Allocate(size);
+    auto middle = ranges.Allocate(1);
+    auto right = ranges.Allocate(ranges.free_units());
+    ASSERT_TRUE(left && middle && right);
+    EXPECT_EQ(ranges.free_units(), 0u);
+    ranges.Free(left);
+    ranges.Free(right);
+    EXPECT_FALSE(ranges.Allocate(ranges.free_units()));
+    EXPECT_EQ(ranges.free_units(), 4095u);
+    ranges.Free(middle);
+    auto all = ranges.Allocate(4096);
+    ASSERT_TRUE(all);
+    EXPECT_EQ(all.offset, 0u);
+    ranges.Free(all);
+  }
+}
 
+TEST(CoroutineFramePool, BurstsCanReuseMoreThan64FramesOfOneSize) {
+  bycorf::detail::CoroutineFramePool pool;
+  std::vector<void*> frames;
+  for (int i = 0; i < 256; ++i) frames.push_back(pool.Allocate(1912));
+  for (auto* frame : frames) pool.Release(frame, 1912);
+  for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
+    ASSERT_EQ(pool.Allocate(1912), *it);
+  }
+  for (auto* frame : frames) pool.Release(frame, 1912);
+}
+
+TEST(CoroutineFramePool, CreatorReusesRemoteReturns) {
+  bycorf::detail::CoroutineFramePool creator;
+  bycorf::detail::CoroutineFramePool receiver;
+  receiver.Release(nullptr, 0);
   for (std::size_t bytes = 64; bytes <= 65536; bytes *= 2) {
-    const std::size_t first = bytes / 2 + 1;
-    void* frame = creator.Allocate(first);
+    void* frame = creator.Allocate(bytes);
     EXPECT_EQ(
         reinterpret_cast<std::uintptr_t>(frame) % alignof(std::max_align_t),
         0u);
-    // A live frame may overwrite its first word. Release must recover the
-    // class from the size alone, even in a different worker's pool.
-    std::memset(frame, 0xab, first);
-    owner.Release(frame, first);
-    void* reused = owner.Allocate(bytes);
+    std::memset(frame, 0xab, bytes);
+    receiver.Release(frame, bytes);
+    void* reused = creator.Allocate(bytes);
     EXPECT_EQ(reused, frame);
     std::memset(reused, 0xcd, bytes);
-    owner.Release(reused, bytes);
+    creator.Release(reused, bytes);
   }
+}
 
-  void* large = creator.Allocate(65537);
-  std::memset(large, 0xef, 65537);
-  owner.Release(large, 65537);
+TEST(CoroutineFramePool, CoalescesCachedRangesUnderPressure) {
+  bycorf::detail::CoroutineFramePool pool;
+  void* first = pool.Allocate(512);
+  void* second = pool.Allocate(1024);
+  // Including the header, the two frames reserve 5 and 9 units. Keep
+  // everything else live so neither cache alone can satisfy the next size.
+  constexpr auto tail = 4 * 1024 * 1024 - 14 * 128 - 127;
+  void* rest = pool.Allocate(tail);
+  pool.Release(first, 512);
+  pool.Release(second, 1024);
+  void* combined = pool.Allocate(1664);
+  EXPECT_EQ(combined, first);
+  std::memset(combined, 1, 1664);
+  pool.Release(combined, 1664);
+  pool.Release(rest, tail);
+}
+
+TEST(CoroutineFramePool, DetachedOwnerSurvivesConcurrentAndLateReturns) {
+  using Pool = bycorf::detail::CoroutineFramePool;
+  std::vector<void*> frames;
+  std::barrier start(3);
+  std::thread owner([&] {
+    Pool pool;
+    // Mix arena-backed frames with overflow allocations.
+    for (int i = 0; i < 256; ++i) frames.push_back(pool.Allocate(32768));
+    start.arrive_and_wait();
+  });
+  auto release = [&](unsigned first) {
+    Pool pool;
+    start.arrive_and_wait();
+    for (auto i = first; i < frames.size(); i += 2) {
+      std::memset(frames[i], 1, 32768);
+      pool.Release(frames[i], 32768);
+    }
+  };
+  std::thread remote(release, 1);
+  release(2);
+  remote.join();
+  owner.join();
+  std::memset(frames.front(), 2, 32768);
+  Pool pool;
+  pool.Release(frames.front(), 32768);
+  constexpr auto large = 4 * 1024 * 1024 + 1;
+  pool.Release(pool.Allocate(large), large);
+}
+
+TEST(CoroutineFramePool, OwnerExitAfterPartialDrain) {
+  using Pool = bycorf::detail::CoroutineFramePool;
+  Pool receiver;
+  void* late;
+  {
+    Pool owner;
+    late = owner.Allocate(128);
+    void* batch[80];
+    for (auto& item : batch) item = owner.Allocate(512);
+    for (auto* item : batch) receiver.Release(item, 512);
+    auto* frame = owner.Allocate(512);
+    owner.Release(frame, 512);
+  }
+  receiver.Release(late, 128);
 }
 
 TEST_F(TaskTransfer, SequentialAwaitsBoundNativeStack) {

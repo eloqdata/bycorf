@@ -50,6 +50,13 @@ frame through registration and initial enqueue. Failure during either step
 removes any partial registration and destroys the frame before the exception
 propagates.
 
+Frame storage follows the creating thread even when another worker destroys
+the task. Each thread lazily acquires an arena shared by all frame sizes.
+Only the creator manages its ranges and local free lists. Other threads
+publish returns to that arena. On thread exit, outstanding frames keep the
+arena alive until the last return. Oversized frames and allocation misses
+can use the heap, so arena capacity does not bound all in-flight tasks.
+
 ## Sleep and wakeups
 
 With `busy_loop_` enabled, an idle worker starts another scheduler round
