@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -573,6 +574,7 @@ bool IoUringBackend::InitMultishotRecv() {
     return true;
   }
 
+  multishot_ring_.available_ = multishot_ring_.entries_;
   multishot_ring_.mask_ = io_uring_buf_ring_mask(multishot_ring_.entries_);
   multishot_ring_.storage_.resize(multishot_ring_.entries_ *
                                   multishot_ring_.buffer_size_);
@@ -687,8 +689,17 @@ absl::Status IoUringBackend::StartRecvMultishot(Connection* connection) {
       connection->recv_paused_) {
     return absl::OkStatus();  // already armed / not arm-able (idempotent)
   }
-  const bool use_multishot =
+  bool use_multishot =
       recv_multishot_enabled_ && connection->recv_mode_ == RecvMode::kMultishot;
+  if (use_multishot && connection->recv_ring_exhausted_) {
+    // Connections that do not read can hold every ring buffer. Receive into
+    // this connection's own buffer until a quarter of the ring is free, so
+    // that others can neither stop it nor make it re-arm in a loop.
+    if (multishot_ring_.available_ < std::max(1U, multishot_ring_.entries_ / 4))
+      use_multishot = false;
+    else
+      connection->recv_ring_exhausted_ = false;
+  }
   if (!use_multishot && !connection->received_buffers_.empty()) {
     return absl::OkStatus();
   }
@@ -718,6 +729,7 @@ absl::Status IoUringBackend::StartRecvMultishot(Connection* connection) {
   });
   if (!status.ok()) return status;
   connection->recv_armed_ = true;
+  connection->recv_from_ring_ = use_multishot;
   connection->inflight_ops_ += 1;
   return absl::OkStatus();
 }
@@ -782,13 +794,15 @@ void IoUringBackend::RecycleMultishotBuffer(std::uint16_t buffer_id) {
                         multishot_ring_.buffer_size_, buffer_id,
                         multishot_ring_.mask_, 0);
   io_uring_buf_ring_advance(multishot_ring_.ring_, 1);
+  ++multishot_ring_.available_;
 }
 
 std::span<const std::byte> IoUringBackend::ViewRecvBuffer(
     const Connection* connection, std::uint16_t buffer_id, std::size_t offset,
     std::size_t length) const {
-  if (connection != nullptr && recv_multishot_enabled_ &&
-      connection->recv_mode_ == RecvMode::kMultishot) {
+  const bool uses_ring = connection != nullptr && recv_multishot_enabled_ &&
+                         connection->recv_mode_ == RecvMode::kMultishot;
+  if (uses_ring && buffer_id != kConnectionBufferId) {
     if (buffer_id >= multishot_ring_.entries_ ||
         offset > multishot_ring_.buffer_size_ ||
         length > multishot_ring_.buffer_size_ - offset) {
@@ -798,7 +812,7 @@ std::span<const std::byte> IoUringBackend::ViewRecvBuffer(
                        buffer_id * multishot_ring_.buffer_size_ + offset;
     return std::span<const std::byte>(base, length);
   }
-  if (connection == nullptr || buffer_id != 0 ||
+  if (connection == nullptr || (buffer_id != 0 && !uses_ring) ||
       offset > connection->read_buffer_.size() ||
       length > connection->read_buffer_.size() - offset) {
     return {};
@@ -821,12 +835,15 @@ void IoUringBackend::HandleMultishotRecv(Connection* connection,
     return;
   }
   const bool has_buffer = (cqe->flags & IORING_CQE_F_BUFFER) != 0;
-  const bool use_multishot =
-      recv_multishot_enabled_ && connection->recv_mode_ == RecvMode::kMultishot;
-  std::uint16_t buffer_id = 0;
+  const bool use_multishot = connection->recv_from_ring_;
+  std::uint16_t buffer_id =
+      recv_multishot_enabled_ && connection->recv_mode_ == RecvMode::kMultishot
+          ? kConnectionBufferId
+          : 0;
   if (has_buffer) {
     buffer_id =
         static_cast<std::uint16_t>(cqe->flags >> IORING_CQE_BUFFER_SHIFT);
+    --multishot_ring_.available_;
   }
   bool notify_reader = false;
 
@@ -839,7 +856,11 @@ void IoUringBackend::HandleMultishotRecv(Connection* connection,
   } else if (cqe->res == 0) {
     connection->recv_eof_ = true;
     notify_reader = true;
-  } else if (cqe->res < 0 && cqe->res != -ECANCELED && cqe->res != -ENOBUFS) {
+  } else if (cqe->res == -ENOBUFS && use_multishot) {
+    // The ring is empty. Keep the waiting reader; the F_MORE-cleared path below
+    // re-arms with the connection's own buffer.
+    connection->recv_ring_exhausted_ = true;
+  } else if (cqe->res < 0 && cqe->res != -ECANCELED) {
     connection->last_error_ = absl::ErrnoToStatus(-cqe->res, "recv failed");
     notify_reader = true;
   } else if (cqe->res > 0) {
@@ -847,8 +868,6 @@ void IoUringBackend::HandleMultishotRecv(Connection* connection,
         absl::StatusCode::kInternal, "recv completion missing selected buffer");
     notify_reader = true;
   }
-  // -ENOBUFS is transient: retain the waiting reader and let the
-  // F_MORE-cleared path re-arm after other readers return their buffers.
 
   if (has_buffer && cqe->res <= 0) {
     RecycleMultishotBuffer(buffer_id);

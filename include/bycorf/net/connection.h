@@ -59,6 +59,10 @@ struct RegisteredFile {
   bool is_fixed_ = false;
 };
 
+// In RecvMode::kMultishot, names the connection's own read_buffer_ instead of a
+// shared ring buffer. A ring has at most 32768 entries, so none has this ID.
+inline constexpr std::uint16_t kConnectionBufferId = 0xffff;
+
 struct ReceivedBuffer {
   std::uint16_t buffer_id_ = 0;
   std::uint32_t size_ = 0;
@@ -95,6 +99,10 @@ struct Connection {
   // consuming bytes from the shared socket after the handoff.
   bool recv_paused_ = false;
   bool recv_armed_ = false;
+  // Buffer source of the armed receive, and whether the shared ring ran empty
+  // under this connection. Both apply to RecvMode::kMultishot only.
+  bool recv_from_ring_ = false;
+  bool recv_ring_exhausted_ = false;
   bool needs_recv_rearm_ =
       false;  // re-arm deferred out of the completion handler
   bool recv_eof_ = false;

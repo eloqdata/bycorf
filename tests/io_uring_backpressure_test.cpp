@@ -277,6 +277,89 @@ TEST(IoUringBackpressure, QueuedReceiveCancellation) {
   std::cout << "PASS queued receive cancellation drains connection ownership\n";
 }
 
+// Two connections share a ring of four buffers. The first never consumes, so it
+// ends up holding all of them; the second must still receive, and the ring must
+// take over again once its buffers are back. Kernels that refuse the ring run
+// the same steps on the one-shot fallback.
+TEST(IoUringBackpressure, ExhaustedReceiveRingLeavesOtherConnectionsReadable) {
+  constexpr unsigned kEntries = 4;
+  bycorf::Worker worker;
+  bycorf::IoUringBackend backend;
+  ASSERT_TRUE(backend
+                  .Init({.ring_entries_ = 64, .recv_buffer_count_ = kEntries},
+                        &worker, -1)
+                  .ok());
+  std::array<std::array<int, 2>, 2> sockets;
+  std::array<bycorf::Connection, 2> connections;
+  for (std::size_t i = 0; i < connections.size(); ++i) {
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                         sockets[i].data()),
+              0);
+    connections[i].worker_ = &worker;
+    connections[i].file_.fd_ = sockets[i][0];
+    connections[i].closed_ = false;
+    ASSERT_TRUE(backend.StartRecvMultishot(&connections[i]).ok());
+  }
+  auto& stalled = connections[0];
+  auto& healthy = connections[1];
+  auto poll_for = [&](std::chrono::milliseconds duration) {
+    const auto deadline = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < deadline) {
+      (void)backend.Submit();
+      backend.Poll();
+    }
+  };
+  for (unsigned i = 0; i < 2 * kEntries; ++i) {
+    ASSERT_EQ(send(sockets[0][1], "x", 1, MSG_NOSIGNAL), 1);
+    poll_for(std::chrono::milliseconds(5));
+  }
+  const auto held = stalled.received_buffers_.size();
+  ASSERT_GE(held, 1U);
+  ASSERT_LE(held, kEntries);
+
+  auto exchange = [&](char byte) {
+    ASSERT_EQ(send(sockets[1][1], &byte, 1, MSG_NOSIGNAL), 1);
+    ASSERT_NO_FATAL_FAILURE(
+        Drain(backend, [&] { return !healthy.received_buffers_.empty(); }));
+    const auto received = healthy.received_buffers_.front();
+    const auto view = backend.ViewRecvBuffer(&healthy, received.buffer_id_, 0,
+                                             received.size_);
+    ASSERT_EQ(view.size(), 1U);
+    EXPECT_EQ(view.front(), static_cast<std::byte>(byte));
+    healthy.received_buffers_.pop_front();
+    backend.ReleaseRecvBuffer(&healthy, received.buffer_id_);
+    ASSERT_TRUE(backend.StartRecvMultishot(&healthy).ok());
+  };
+  for (const char byte : {'a', 'b', 'c'})
+    ASSERT_NO_FATAL_FAILURE(exchange(byte));
+
+  // The stalled reader catches up without losing what the socket kept back.
+  std::size_t consumed = 0;
+  while (consumed < 2 * kEntries) {
+    ASSERT_NO_FATAL_FAILURE(
+        Drain(backend, [&] { return !stalled.received_buffers_.empty(); }));
+    const auto received = stalled.received_buffers_.front();
+    consumed += received.size_;
+    stalled.received_buffers_.pop_front();
+    backend.ReleaseRecvBuffer(&stalled, received.buffer_id_);
+    if (stalled.received_buffers_.empty())
+      ASSERT_TRUE(backend.StartRecvMultishot(&stalled).ok());
+  }
+  EXPECT_EQ(consumed, 2 * kEntries);
+  ASSERT_NO_FATAL_FAILURE(exchange('d'));
+  ASSERT_NO_FATAL_FAILURE(exchange('e'));
+  if (held == kEntries) {
+    EXPECT_TRUE(healthy.recv_from_ring_);
+    EXPECT_FALSE(healthy.recv_ring_exhausted_);
+  }
+
+  backend.Shutdown();
+  for (const auto& pair : sockets) {
+    close(pair[0]);
+    close(pair[1]);
+  }
+}
+
 TEST(IoUringBackpressure, LateCancelBeforeTagReuse) {
   Fixture fixture;
   ASSERT_NO_FATAL_FAILURE(fixture.Init());
