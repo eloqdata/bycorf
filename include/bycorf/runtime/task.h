@@ -84,12 +84,10 @@ class Task {
       return detail::AllocateCoroutineFrame(size);
     }
 
-    static void operator delete(void* frame, std::size_t) noexcept {
-      detail::ReleaseCoroutineFrame(frame);
-    }
-
-    static void operator delete(void* frame) noexcept {
-      detail::ReleaseCoroutineFrame(frame);
+    // Keep only the sized overload so the pool can recover the class without
+    // reserving a header in every live coroutine frame.
+    static void operator delete(void* frame, std::size_t size) noexcept {
+      detail::ReleaseCoroutineFrame(frame, size);
     }
 
     Task get_return_object() noexcept {
