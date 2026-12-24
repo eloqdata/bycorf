@@ -44,6 +44,9 @@ absl::Status Server::Start(const ServerOptions& options) {
     return absl::Status(absl::StatusCode::kInvalidArgument,
                         "thread_count must be >= 1");
   }
+  if (!IsValidCoroutineFramePoolMiB(options.coroutine_frame_pool_mib_)) {
+    return absl::InvalidArgumentError("invalid coroutine frame pool size");
+  }
   if (services_.empty()) [[unlikely]] {
     return absl::Status(absl::StatusCode::kFailedPrecondition,
                         "no services registered");
@@ -112,22 +115,7 @@ int Server::completion_fd() const noexcept { return runtime_.completion_fd(); }
 int Server::exit_code() const noexcept { return runtime_.exit_code(); }
 
 int Server::RunWorker(unsigned index, Worker& worker) {
-  WorkerOptions worker_options;
-  worker_options.idle_timeout_ms_ = options_.idle_timeout_ms_;
-  worker_options.recv_buffer_count_ = options_.recv_buffer_count_;
-  worker_options.ring_entries_ = options_.ring_entries_;
-  worker_options.busy_poll_us_ = options_.busy_poll_us_;
-  worker_options.busy_loop_ = options_.busy_loop_;
-  worker_options.foreground_budget_us_ = options_.foreground_budget_us_;
-  worker_options.background_budget_us_ = options_.background_budget_us_;
-  worker_options.background_warrant_percent_ =
-      options_.background_warrant_percent_;
-  worker_options.spdk_max_completions_per_poll_ =
-      options_.spdk_max_completions_per_poll_;
-  worker_options.spdk_foreground_pre_poll_us_ =
-      options_.spdk_foreground_pre_poll_us_;
-
-  auto init_status = worker.Init(worker_options);
+  auto init_status = worker.Init(options_);
   if (!init_status.ok()) [[unlikely]] {
     spdlog::error("worker[{}] init failed: {}", index, init_status.message());
 #if BYCORF_KERNEL_BYPASS

@@ -28,7 +28,9 @@
 
 namespace bycorf {
 
-struct ServerOptions {
+// Every worker receives the same scheduler, I/O and frame pool settings.
+// Set inherited fields by assignment (C++ designators name direct members).
+struct ServerOptions : WorkerOptions {
   std::string bind_ip_ = "0.0.0.0";
   // When non-empty, bind every service endpoint on every listed address.
   // Entries may be IPv4, IPv6, hostnames, or "*".
@@ -38,19 +40,6 @@ struct ServerOptions {
   bool pin_workers_ = true;
   std::vector<unsigned> cpu_ids_;
   bool reuse_port_ = true;
-  int idle_timeout_ms_ = -1;
-  // Multishot recv buffer-ring entries. Zero uses per-connection one-shot recv.
-  unsigned recv_buffer_count_ = 1024;
-  unsigned ring_entries_ = 256;  // io_uring SQ ring size
-  unsigned busy_poll_us_ = 0;
-  unsigned foreground_budget_us_ = 1000;
-  unsigned background_budget_us_ = 50;
-  unsigned background_warrant_percent_ = 10;
-  unsigned spdk_max_completions_per_poll_ = 0;
-  unsigned spdk_foreground_pre_poll_us_ = 0;
-  // Keep running full event-loop rounds when idle. This takes precedence over
-  // busy_poll_us_ and can consume a dedicated CPU per worker.
-  bool busy_loop_ = false;
 };
 
 // Hosts one or more Services on a pool of independently scheduled workers. The

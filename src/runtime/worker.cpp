@@ -190,6 +190,12 @@ absl::Status Worker::Init(const WorkerOptions& options) {
         "worker scheduler budgets must be positive and background "
         "warrant must be <= 100%");
   }
+  // Service roots allocate frames between Init and Run, before prefaulting.
+  if (!detail::g_coroutine_frame_pool.Configure(
+          options.coroutine_frame_pool_mib_)) {
+    return absl::InvalidArgumentError(
+        "invalid coroutine frame pool size or thread arena already in use");
+  }
   FreezeIoBackends();
   options_ = options;
   cycle_frequency_ = CycleFrequency();

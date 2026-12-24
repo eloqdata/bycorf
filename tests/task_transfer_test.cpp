@@ -159,6 +159,37 @@ TEST(CoroutineFramePool, PrefaultPreservesQueuedRootsAndCachedBlocks) {
   pool.Release(root, bytes);
 }
 
+TEST(CoroutineFramePool, CapacityIsFixedOnFirstUse) {
+  bycorf::detail::CoroutineFramePool pool;
+  EXPECT_EQ(bycorf::kDefaultCoroutineFramePoolMiB, 8u);
+  EXPECT_FALSE(pool.Configure(0));
+  EXPECT_FALSE(pool.Configure(UINT32_MAX));
+  pool.Prefault();
+  ASSERT_TRUE(pool.Configure(1));
+  void* frame = pool.Allocate(512);
+  EXPECT_FALSE(pool.Configure(2));
+  EXPECT_TRUE(pool.Configure(1));
+  pool.Release(frame, 512);
+}
+
+TEST(CoroutineFramePool, RemoteReleaseUsesCreatorCapacity) {
+  using Pool = bycorf::detail::CoroutineFramePool;
+  Pool creator;
+  Pool receiver;
+  ASSERT_TRUE(receiver.Configure(1));
+  // Two 3 MiB frames fit in the default arena, but neither fits in the
+  // receiver's. Both must return to the creator regardless of its peer.
+  constexpr auto bytes = 3 * 1024 * 1024;
+  void* first = creator.Allocate(bytes);
+  void* second = creator.Allocate(bytes);
+  receiver.Release(first, bytes);
+  receiver.Release(second, bytes);
+  auto* reused = creator.Allocate(bytes);
+  EXPECT_TRUE(reused == first || reused == second);
+  creator.Release(reused, bytes);
+  creator.Release(receiver.Allocate(bytes), bytes);
+}
+
 TEST(CoroutineFramePool, CreatorReusesRemoteReturns) {
   bycorf::detail::CoroutineFramePool creator;
   bycorf::detail::CoroutineFramePool receiver;
@@ -178,20 +209,30 @@ TEST(CoroutineFramePool, CreatorReusesRemoteReturns) {
 }
 
 TEST(CoroutineFramePool, CoalescesCachedRangesUnderPressure) {
-  bycorf::detail::CoroutineFramePool pool;
-  void* first = pool.Allocate(512);
-  void* second = pool.Allocate(1024);
-  // Including the header, the two frames reserve 5 and 9 units. Keep
-  // everything else live so neither cache alone can satisfy the next size.
-  constexpr auto tail = 4 * 1024 * 1024 - 14 * 128 - 127;
-  void* rest = pool.Allocate(tail);
-  pool.Release(first, 512);
-  pool.Release(second, 1024);
-  void* combined = pool.Allocate(1664);
-  EXPECT_EQ(combined, first);
-  std::memset(combined, 1, 1664);
-  pool.Release(combined, 1664);
-  pool.Release(rest, tail);
+  constexpr std::size_t mib = 1024 * 1024;
+  for (unsigned capacity : {1u, 4u, 8u, 16u}) {
+    SCOPED_TRACE(capacity);
+    bycorf::detail::CoroutineFramePool pool;
+    ASSERT_TRUE(pool.Configure(capacity));
+    void* first = pool.Allocate(512);
+    void* second = pool.Allocate(1024);
+    // Including the header, the first two frames reserve 5 and 9 units.
+    // Fill exactly the configured arena with individually poolable frames.
+    constexpr auto chunk = mib - 127;
+    constexpr auto tail = chunk - 14 * 128;
+    std::vector<void*> chunks;
+    for (unsigned i = 1; i < capacity; ++i)
+      chunks.push_back(pool.Allocate(chunk));
+    void* rest = pool.Allocate(tail);
+    pool.Release(first, 512);
+    pool.Release(second, 1024);
+    void* combined = pool.Allocate(1664);
+    EXPECT_EQ(combined, first);
+    std::memset(combined, 1, 1664);
+    pool.Release(combined, 1664);
+    pool.Release(rest, tail);
+    for (auto* frame : chunks) pool.Release(frame, chunk);
+  }
 }
 
 TEST(CoroutineFramePool, DetachedOwnerSurvivesConcurrentAndLateReturns) {
