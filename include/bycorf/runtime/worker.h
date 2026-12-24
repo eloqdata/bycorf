@@ -38,6 +38,7 @@
 #include "bycorf/io/storage.h"
 #include "bycorf/io/storage_backend.h"
 #include "bycorf/net/connection.h"
+#include "bycorf/runtime/coroutine_frame_pool.h"
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/task.h"
 
@@ -66,6 +67,8 @@ struct WorkerOptions {
   // Keep running full event-loop rounds when idle. This takes precedence over
   // busy_poll_us_ and can consume a dedicated CPU per worker.
   bool busy_loop_ = false;
+  // Per-thread arena capacity at startup. Excess frames fall back to the heap.
+  unsigned coroutine_frame_pool_mib_ = kDefaultCoroutineFramePoolMiB;
 };
 
 // The per-core scheduler: ready queue, connection table, cross-core mailbox and

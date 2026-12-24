@@ -22,6 +22,16 @@
 #include <cstdint>
 #include <new>
 
+namespace bycorf {
+
+// Payload capacity per creating thread. TLSF descriptors are additional.
+inline constexpr unsigned kDefaultCoroutineFramePoolMiB = 8;
+
+// True if the nonempty arena and its range descriptors are representable.
+bool IsValidCoroutineFramePoolMiB(unsigned mib) noexcept;
+
+}  // namespace bycorf
+
 namespace bycorf::detail {
 
 // The frame payload belongs to the creating thread's arena until returned,
@@ -36,19 +46,26 @@ class CoroutineFramePool {
     Block* next;
   };
 
-  static constexpr std::size_t kBytes = 4 * 1024 * 1024;
-  static constexpr std::size_t kUnit = 128;
+  // A raw allocation has no Block header. Its cutoff must stay identical
+  // across threads, including a receiver with a different arena capacity.
+  static constexpr std::size_t kRawThreshold = 4 * 1024 * 1024;
   static constexpr unsigned kClasses = 64;
-  static_assert(kUnit % alignof(Block) == 0);
   static constexpr std::uint32_t Units(std::size_t bytes) noexcept {
     return (bytes + sizeof(Block) + kUnit - 1) / kUnit;
   }
 
  public:
+  static constexpr std::size_t kUnit = 128;
+  static_assert(kUnit % alignof(Block) == 0);
+
   CoroutineFramePool() = default;
   CoroutineFramePool(const CoroutineFramePool&) = delete;
   CoroutineFramePool& operator=(const CoroutineFramePool&) = delete;
   ~CoroutineFramePool();
+
+  // Configure before the first frame. An existing arena may still own
+  // suspended tasks, so only an unchanged capacity is accepted afterwards.
+  bool Configure(unsigned mib) noexcept;
 
   // Best-effort, owner-thread startup hint. Leaves an unused pool lazy and
   // preserves every existing frame, including roots queued before Run().
@@ -57,7 +74,7 @@ class CoroutineFramePool {
   // A hit only changes the local list. The range stays reserved in TLSF
   // until a different size needs the space.
   void* Allocate(std::size_t requested) {
-    if (requested > kBytes - sizeof(Block)) [[unlikely]]
+    if (requested > kRawThreshold - sizeof(Block)) [[unlikely]]
       return ::operator new(requested);
     const auto units = Units(requested);
     if (units <= kClasses && recent_[units - 1]) [[likely]] {
@@ -70,7 +87,7 @@ class CoroutineFramePool {
   // Sized delete supplies the original request. Only a remote release has
   // to save the size for a later drain by the arena owner.
   void Release(void* frame, std::size_t requested) noexcept {
-    if (!frame || requested > kBytes - sizeof(Block)) [[unlikely]] {
+    if (!frame || requested > kRawThreshold - sizeof(Block)) [[unlikely]] {
       ::operator delete(frame);
       return;
     }
@@ -106,6 +123,7 @@ class CoroutineFramePool {
 
   Arena* arena_ = nullptr;
   std::uint32_t live_ = 0;
+  unsigned capacity_mib_ = kDefaultCoroutineFramePoolMiB;
   std::uint64_t nonempty_ = 0;
   std::array<Block*, kClasses> recent_{};
 };

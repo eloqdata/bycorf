@@ -52,12 +52,16 @@ propagates.
 
 Frame storage follows the creating thread even when another worker destroys
 the task. Each thread lazily acquires an arena shared by all frame sizes.
-At loop startup the worker asks the kernel to prefault its existing arena
-for writes. This best-effort step preserves queued frames and leaves unused
-pools lazy. Only the creator manages its ranges and local free lists. Other threads
-publish returns to that arena. On thread exit, outstanding frames keep the
-arena alive until the last return. Oversized frames and allocation misses
-can use the heap, so arena capacity does not bound all in-flight tasks.
+`Worker::Init` selects its capacity before services create root tasks.
+`ServerOptions` inherits these settings from `WorkerOptions`, so the same
+capacity applies to each worker started by a server. A thread that already
+owns an arena cannot change its capacity. At loop startup the worker asks
+the kernel to prefault its existing arena for writes. This best-effort step
+preserves queued frames and leaves unused pools lazy. Only the creator
+manages its ranges and local free lists. Other threads publish returns to
+that arena. On thread exit, outstanding frames keep the arena alive until
+the last return. Oversized frames and allocation misses can use the heap,
+so arena capacity does not bound all in-flight tasks.
 
 ## Sleep and wakeups
 

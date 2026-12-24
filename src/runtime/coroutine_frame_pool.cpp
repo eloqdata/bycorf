@@ -23,15 +23,22 @@
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <span>
+#include <type_traits>
 
 #include "bycorf/base/tlsf_range_allocator.h"
 
-namespace bycorf::detail {
+namespace bycorf {
+namespace {
+constexpr std::size_t kMiB = 1024 * 1024;
+}  // namespace
 
-struct CoroutineFramePool::Arena {
+namespace detail {
+
+struct alignas(std::max_align_t) CoroutineFramePool::Arena {
   static inline Block closed{};
-  alignas(Block) std::byte storage[kBytes];
-  TlsfRangeAllocator::Metadata metadata[kBytes / kUnit];
+  std::byte* const storage;
   TlsfRangeAllocator ranges;
   // Only the owner touches pending. Remote threads publish a detached block
   // once, then stop accessing both the block and its arena.
@@ -39,8 +46,24 @@ struct CoroutineFramePool::Arena {
   std::atomic<Block*> returned{nullptr};
   std::atomic<std::uint32_t> detached_refs{0};
 
-  Arena() {
-    static_assert(kBytes / kUnit <= TlsfRangeAllocator::kMaxCapacity);
+  using Metadata = TlsfRangeAllocator::Metadata;
+
+  // One allocation keeps the payload and the descriptors alive through
+  // detached returns. Only descriptors need construction before first use.
+  static Arena* Create(std::size_t bytes) noexcept {
+    static_assert(kMiB % kUnit == 0 && kMiB % alignof(Metadata) == 0);
+    static_assert(sizeof(Arena) % alignof(Block) == 0);
+    static_assert(sizeof(Arena) <= kMiB);
+    const auto units = bytes / kUnit;
+    auto* base = static_cast<std::byte*>(::operator new(
+        sizeof(Arena) + bytes + units * sizeof(Metadata), std::nothrow));
+    if (!base) return nullptr;
+    auto* data = base + sizeof(Arena);
+    auto* metadata = ::new (data + bytes) Metadata[units];
+    return ::new (base) Arena(data, {metadata, units});
+  }
+
+  Arena(std::byte* data, std::span<Metadata> metadata) : storage(data) {
     if (!ranges.Init(metadata)) std::abort();
   }
 
@@ -70,8 +93,11 @@ struct CoroutineFramePool::Arena {
   }
 
   void DropDetached(std::uint32_t count) noexcept {
-    if (detached_refs.fetch_sub(count, std::memory_order_acq_rel) == count)
-      delete this;
+    if (detached_refs.fetch_sub(count, std::memory_order_acq_rel) == count) {
+      static_assert(std::is_trivially_destructible_v<Metadata>);
+      this->~Arena();
+      ::operator delete(this);
+    }
   }
 
   void ReturnRemote(Block* b) noexcept {
@@ -85,6 +111,13 @@ struct CoroutineFramePool::Arena {
     DropDetached(1);
   }
 };
+
+bool CoroutineFramePool::Configure(unsigned mib) noexcept {
+  if (!IsValidCoroutineFramePoolMiB(mib)) return false;
+  if (arena_) return capacity_mib_ == mib;
+  capacity_mib_ = mib;
+  return true;
+}
 
 CoroutineFramePool::~CoroutineFramePool() {
   if (arena_) arena_->Detach(live_);
@@ -102,8 +135,8 @@ void CoroutineFramePool::Prefault() noexcept {
   const auto prefix = start % static_cast<std::size_t>(page_size);
   // Older kernels, unavailable memory and partial population all leave the
   // original mapping usable. Remaining pages fault in normally on demand.
-  (void)::madvise(reinterpret_cast<void*>(start - prefix), kBytes + prefix,
-                  MADV_POPULATE_WRITE);
+  (void)::madvise(reinterpret_cast<void*>(start - prefix),
+                  capacity_mib_ * kMiB + prefix, MADV_POPULATE_WRITE);
 #endif
 }
 
@@ -141,7 +174,7 @@ void CoroutineFramePool::Drain() noexcept {
 
 void* CoroutineFramePool::AllocateCold(std::size_t requested,
                                        std::uint32_t units) {
-  if (!arena_) arena_ = new (std::nothrow) Arena;
+  if (!arena_) arena_ = Arena::Create(capacity_mib_ * kMiB);
   if (arena_) {
     Drain();
     if (units <= kClasses && recent_[units - 1]) {
@@ -169,4 +202,14 @@ void* CoroutineFramePool::AllocateCold(std::size_t requested,
              Block{{nullptr}, nullptr} +
          1;
 }
-}  // namespace bycorf::detail
+}  // namespace detail
+
+bool IsValidCoroutineFramePoolMiB(unsigned mib) noexcept {
+  // Reserve one MiB of size_t headroom for the arena header as well as
+  // checking TLSF's 32-bit unit count before multiplying by the capacity.
+  constexpr auto units = kMiB / detail::CoroutineFramePool::kUnit;
+  constexpr auto bytes = kMiB + units * sizeof(TlsfRangeAllocator::Metadata);
+  return mib > 0 && mib <= TlsfRangeAllocator::kMaxCapacity / units &&
+         mib <= (std::numeric_limits<std::size_t>::max() - kMiB) / bytes;
+}
+}  // namespace bycorf

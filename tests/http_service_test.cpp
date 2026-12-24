@@ -35,6 +35,17 @@ std::string Flatten(const HttpResponse& response) {
   return result;
 }
 
+TEST(TcpServiceStartup, InvalidFramePoolRejectedBeforeWorkerLaunch) {
+  ServerOptions options;
+  EXPECT_EQ(options.coroutine_frame_pool_mib_, 8u);
+  options.coroutine_frame_pool_mib_ = 0;
+  HttpService service(12345);
+  Server server;
+  server.AddService(&service);
+  EXPECT_EQ(server.Start(options).code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_FALSE(server.started());
+}
+
 TEST(TcpServiceStartup, UnixBindFailurePrecedesWorkerLaunch) {
   char dir[] = "/tmp/bycorf-unix-XXXXXX";
   ASSERT_NE(::mkdtemp(dir), nullptr);
