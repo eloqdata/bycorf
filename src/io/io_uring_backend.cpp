@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -95,6 +96,35 @@ ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE absl::Status SubmitError(int rc) {
                              std::string(std::strerror(-rc)));
 }
 
+absl::Status RingSetupError(int rc, unsigned ring_entries) {
+  if (rc == -ENOMEM) {
+    return absl::ResourceExhaustedError(
+        "io_uring setup exhausted locked memory; raise memlock");
+  }
+  std::string message = "io_uring setup failed: ";
+  message += std::strerror(-rc);
+  if (rc == -EINVAL) {
+    // The kernel rejects both a flag that it does not know and a ring size out
+    // of range with EINVAL, so name both. IORING_SETUP_DEFER_TASKRUN is the
+    // newest flag that Init() passes.
+    message += "; Linux 6.1 or newer is required";
+    if (utsname name{}; ::uname(&name) == 0) {
+      message += ", this is ";
+      message += name.release;
+    }
+    message += "; also check ring_entries_, which is ";
+    message += std::to_string(ring_entries);
+    message += " and must be from 1 to 32768";
+  } else if (rc == -EPERM || rc == -ENOSYS) {
+    message +=
+        "; check the kernel.io_uring_disabled setting and the seccomp profile "
+        "of the container";
+  } else {
+    return absl::InternalError(message);
+  }
+  return absl::FailedPreconditionError(message);
+}
+
 }  // namespace
 
 IoUringBackend::~IoUringBackend() { Shutdown(); }
@@ -112,15 +142,7 @@ absl::Status IoUringBackend::Init(const IoBackendOptions& options,
                  IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_SINGLE_ISSUER;
   const int rc =
       io_uring_queue_init_params(options.ring_entries_, &ring_, &params);
-  if (rc < 0) {
-    if (rc == -ENOMEM) {
-      return absl::Status(
-          absl::StatusCode::kResourceExhausted,
-          "io_uring setup exhausted locked memory; raise memlock");
-    }
-    return absl::Status(absl::StatusCode::kInternal,
-                        "io_uring_queue_init_params failed");
-  }
+  if (rc < 0) return RingSetupError(rc, options.ring_entries_);
   // We rely on IORING_FEAT_NODROP: the kernel queues overflowed completions
   // instead of dropping them (and makes submit return -EBUSY as backpressure).
   if ((params.features & IORING_FEAT_NODROP) == 0) {
