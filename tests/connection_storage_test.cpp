@@ -15,6 +15,7 @@
  */
 
 #include <fcntl.h>
+#include <liburing.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -27,6 +28,7 @@
 #include "bycorf/io/storage.h"
 #include "bycorf/net/connection.h"
 #include "runtime_test.h"
+#include "worker_wait_test_peer.h"
 
 namespace {
 
@@ -111,6 +113,57 @@ bycorf::Task<absl::Status> CheckStorage(bycorf::Worker& worker) {
 
 TEST(ConnectionStorage, BorrowSurvivesTableGrowthAndCloseUntilLastRelease) {
   bycorf::test::RunOnWorker(CheckStorage);
+}
+
+bycorf::Task<absl::Status> CheckClosedWithInFlightReceive(
+    bycorf::Worker& worker) {
+  std::vector<std::weak_ptr<int>> lifetimes;
+  for (unsigned round = 0; round < 8; ++round) {
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                   sockets) != 0) {
+      ADD_FAILURE() << "create socket pair";
+      co_return absl::InternalError("socketpair failed");
+    }
+
+    bycorf::Connection initial;
+    initial.worker_ = &worker;
+    initial.file_.fd_ = sockets[0];
+    initial.closed_ = false;
+    auto sentinel = std::make_shared<int>(0);
+    lifetimes.emplace_back(sentinel);
+    initial.tls_state_ =
+        std::shared_ptr<bycorf::TlsState>(std::move(sentinel), nullptr);
+    auto* connection = worker.AddConnection(std::move(initial));
+    EXPECT_TRUE(worker.EnsureRecvArmed(connection).ok());
+
+    auto& kernel = bycorf::WorkerWaitTestPeer::Kernel(worker);
+    EXPECT_TRUE(kernel.Submit().ok());
+    EXPECT_EQ(send(sockets[1], "x", 1, MSG_NOSIGNAL), 1);
+    // Complete the armed receive in the kernel while leaving its CQE unreaped,
+    // then close the connection before Poll() runs.
+    alarm(2);
+    EXPECT_GE(io_uring_enter(kernel.WakeHandle(), 0, 1, IORING_ENTER_GETEVENTS,
+                             nullptr),
+              0);
+    alarm(0);
+
+    worker.BeginClose(connection, absl::CancelledError("close race test"),
+                      bycorf::CloseMode::kLocalClose);
+    close(sockets[1]);
+  }
+
+  (void)co_await bycorf::SleepFor(worker, 20ms);
+  for (std::size_t i = 0; i < lifetimes.size(); ++i) {
+    EXPECT_TRUE(lifetimes[i].expired())
+        << "retired connection " << i << " leaked after in-flight receive";
+  }
+  co_return absl::OkStatus();
+}
+
+TEST(ConnectionStorage, ClosedConnectionWithInFlightReceiveIsReclaimed) {
+  bycorf::test::RunOnWorker(CheckClosedWithInFlightReceive,
+                            {.recv_buffer_count_ = 4});
 }
 
 }  // namespace

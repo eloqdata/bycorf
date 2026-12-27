@@ -642,4 +642,169 @@ TEST(IoUringBackpressure, NetworkAndStorageShareRing) {
   ASSERT_EQ(closed.result, 0);
 }
 
+TEST(IoUringBackpressure, ClosedConnectionDiscardsInFlightReceive) {
+  bycorf::Worker worker;
+  bycorf::IoUringBackend backend;
+  ASSERT_TRUE(
+      backend.Init({.ring_entries_ = 64, .recv_buffer_count_ = 4}, &worker, -1)
+          .ok());
+
+  for (unsigned round = 0; round < 8; ++round) {
+    int sockets[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                         sockets),
+              0);
+    bycorf::Connection connection;
+    connection.worker_ = &worker;
+    connection.file_.fd_ = sockets[0];
+    connection.closed_ = false;
+    ASSERT_TRUE(backend.StartRecvMultishot(&connection).ok());
+    ASSERT_TRUE(backend.Submit().ok());
+
+    ASSERT_EQ(send(sockets[1], "ab", 2, MSG_NOSIGNAL), 2);
+    // Let the kernel post the positive receive CQE before the connection
+    // closes and before Poll() reaps it.
+    alarm(2);
+    ASSERT_GE(io_uring_enter(backend.WakeHandle(), 0, 1, IORING_ENTER_GETEVENTS,
+                             nullptr),
+              0);
+    alarm(0);
+
+    connection.last_error_ = absl::CancelledError("local close");
+    connection.closing_ = true;
+    connection.state_ = bycorf::ConnectionState::kClosing;
+    ASSERT_TRUE(backend.SubmitCancelRecv(&connection, nullptr).ok());
+    ASSERT_EQ(close(sockets[0]), 0);
+    connection.file_.fd_ = -1;
+    connection.closed_ = true;
+    connection.retired_ = true;
+
+    ASSERT_NO_FATAL_FAILURE(Drain(backend, [&] {
+      return !connection.recv_armed_ && connection.inflight_ops_ == 0;
+    }));
+    EXPECT_TRUE(connection.received_buffers_.empty()) << "round " << round;
+    EXPECT_TRUE(absl::IsCancelled(connection.last_error_))
+        << connection.last_error_;
+    EXPECT_FALSE(connection.needs_recv_rearm_);
+    ASSERT_EQ(close(sockets[1]), 0);
+  }
+
+  // A subsequent connection must still receive cleanly without ring starvation.
+  int sockets[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                       sockets),
+            0);
+  bycorf::Connection healthy;
+  healthy.worker_ = &worker;
+  healthy.file_.fd_ = sockets[0];
+  healthy.closed_ = false;
+  ASSERT_TRUE(backend.StartRecvMultishot(&healthy).ok());
+  ASSERT_EQ(send(sockets[1], "z", 1, MSG_NOSIGNAL), 1);
+  ASSERT_NO_FATAL_FAILURE(
+      Drain(backend, [&] { return !healthy.received_buffers_.empty(); }));
+  const auto received = healthy.received_buffers_.front();
+  const auto view =
+      backend.ViewRecvBuffer(&healthy, received.buffer_id_, 0, received.size_);
+  ASSERT_EQ(view.size(), 1U);
+  EXPECT_EQ(view.front(), std::byte{'z'});
+  EXPECT_FALSE(healthy.recv_ring_exhausted_);
+  healthy.received_buffers_.pop_front();
+  backend.ReleaseRecvBuffer(&healthy, received.buffer_id_);
+  if (healthy.recv_armed_) {
+    healthy.closing_ = true;
+    healthy.state_ = bycorf::ConnectionState::kClosing;
+    ASSERT_TRUE(backend.SubmitCancelRecv(&healthy, nullptr).ok());
+    ASSERT_NO_FATAL_FAILURE(Drain(backend, [&] {
+      return !healthy.recv_armed_ && healthy.inflight_ops_ == 0;
+    }));
+  }
+  ASSERT_EQ(close(sockets[0]), 0);
+  ASSERT_EQ(close(sockets[1]), 0);
+  backend.Shutdown();
+}
+
+}  // namespace
+
+namespace bycorf {
+
+class IoUringBackendTestPeer {
+ public:
+  static void TestClosedConnectionRecyclesMultishotRingBuffer() {
+    Worker worker;
+    IoUringBackend backend;
+    ASSERT_TRUE(
+        backend.Init({.ring_entries_ = 8, .recv_buffer_count_ = 0}, &worker, -1)
+            .ok());
+
+    constexpr unsigned kEntries = 4;
+    constexpr unsigned kBufSize = 64;
+    alignas(4096) std::array<std::byte, 4096> ring_mem{};
+    auto* ring = reinterpret_cast<io_uring_buf_ring*>(ring_mem.data());
+    io_uring_buf_ring_init(ring);
+
+    backend.recv_multishot_enabled_ = true;
+    backend.multishot_ring_.ring_ = ring;
+    backend.multishot_ring_.entries_ = kEntries;
+    backend.multishot_ring_.available_ = kEntries;
+    backend.multishot_ring_.buffer_size_ = kBufSize;
+    backend.multishot_ring_.mask_ = io_uring_buf_ring_mask(kEntries);
+    backend.multishot_ring_.storage_.resize(kEntries * kBufSize);
+
+    Connection connection;
+    connection.worker_ = &worker;
+    connection.state_ = ConnectionState::kDraining;
+    connection.closing_ = true;
+    connection.closed_ = true;
+    connection.retired_ = true;
+    connection.recv_mode_ = RecvMode::kMultishot;
+    connection.recv_from_ring_ = true;
+    connection.recv_armed_ = true;
+    connection.inflight_ops_ = 1;
+    connection.last_error_ = absl::CancelledError("closed");
+
+    constexpr std::uint16_t kBid = 2;
+    io_uring_cqe data_cqe{};
+    data_cqe.res = 16;
+    data_cqe.flags =
+        IORING_CQE_F_BUFFER | IORING_CQE_F_MORE |
+        (static_cast<std::uint32_t>(kBid) << IORING_CQE_BUFFER_SHIFT);
+    backend.HandleMultishotRecv(&connection, &data_cqe);
+
+    EXPECT_TRUE(connection.received_buffers_.empty());
+    EXPECT_EQ(backend.multishot_ring_.available_, kEntries);
+    EXPECT_EQ(ring->tail, 1U);
+    EXPECT_EQ(ring->bufs[0].bid, kBid);
+    EXPECT_EQ(ring->bufs[0].addr,
+              reinterpret_cast<std::uint64_t>(
+                  backend.multishot_ring_.storage_.data() + kBid * kBufSize));
+    EXPECT_TRUE(connection.recv_armed_);
+    EXPECT_EQ(connection.inflight_ops_, 1U);
+    EXPECT_TRUE(absl::IsCancelled(connection.last_error_));
+
+    io_uring_cqe cancel_cqe{};
+    cancel_cqe.res = -ECANCELED;
+    cancel_cqe.flags = 0;
+    backend.HandleMultishotRecv(&connection, &cancel_cqe);
+
+    EXPECT_FALSE(connection.recv_armed_);
+    EXPECT_EQ(connection.inflight_ops_, 0U);
+    EXPECT_FALSE(connection.needs_recv_rearm_);
+    EXPECT_TRUE(connection.received_buffers_.empty());
+    EXPECT_EQ(backend.multishot_ring_.available_, kEntries);
+
+    // Detach synthetic ring memory before Shutdown frees kernel-owned rings.
+    backend.multishot_ring_.ring_ = nullptr;
+    backend.Shutdown();
+  }
+};
+
+}  // namespace bycorf
+
+namespace {
+
+TEST(IoUringBackpressure, ClosedConnectionRecyclesMultishotRingBuffer) {
+  bycorf::IoUringBackendTestPeer::
+      TestClosedConnectionRecyclesMultishotRingBuffer();
+}
+
 }  // namespace

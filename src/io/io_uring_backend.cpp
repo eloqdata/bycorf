@@ -858,6 +858,9 @@ void IoUringBackend::HandleMultishotRecv(Connection* connection,
   }
   const bool has_buffer = (cqe->flags & IORING_CQE_F_BUFFER) != 0;
   const bool use_multishot = connection->recv_from_ring_;
+  const bool closing = connection->state_ != ConnectionState::kActive ||
+                       connection->closing_ || connection->closed_ ||
+                       connection->retired_;
   std::uint16_t buffer_id =
       recv_multishot_enabled_ && connection->recv_mode_ == RecvMode::kMultishot
           ? kConnectionBufferId
@@ -868,30 +871,35 @@ void IoUringBackend::HandleMultishotRecv(Connection* connection,
     --multishot_ring_.available_;
   }
   bool notify_reader = false;
+  bool keep_buffer = false;
 
-  if (cqe->res > 0 && (has_buffer || !use_multishot)) {
-    if (options_.idle_timeout_ms_ > 0) connection->last_active_ms_ = NowMs();
-    connection->received_buffers_.push_back(
-        ReceivedBuffer{.buffer_id_ = buffer_id,
-                       .size_ = static_cast<std::uint32_t>(cqe->res)});
-    notify_reader = true;
-  } else if (cqe->res == 0) {
-    connection->recv_eof_ = true;
-    notify_reader = true;
-  } else if (cqe->res == -ENOBUFS && use_multishot) {
-    // The ring is empty. Keep the waiting reader; the F_MORE-cleared path below
-    // re-arms with the connection's own buffer.
-    connection->recv_ring_exhausted_ = true;
-  } else if (cqe->res < 0 && cqe->res != -ECANCELED) {
-    connection->last_error_ = absl::ErrnoToStatus(-cqe->res, "recv failed");
-    notify_reader = true;
-  } else if (cqe->res > 0) {
-    connection->last_error_ = absl::Status(
-        absl::StatusCode::kInternal, "recv completion missing selected buffer");
-    notify_reader = true;
+  if (!closing) {
+    if (cqe->res > 0 && (has_buffer || !use_multishot)) {
+      if (options_.idle_timeout_ms_ > 0) connection->last_active_ms_ = NowMs();
+      connection->received_buffers_.push_back(
+          ReceivedBuffer{.buffer_id_ = buffer_id,
+                         .size_ = static_cast<std::uint32_t>(cqe->res)});
+      keep_buffer = has_buffer;
+      notify_reader = true;
+    } else if (cqe->res == 0) {
+      connection->recv_eof_ = true;
+      notify_reader = true;
+    } else if (cqe->res == -ENOBUFS && use_multishot) {
+      // The ring is empty. Keep the waiting reader; the F_MORE-cleared path
+      // below re-arms with the connection's own buffer.
+      connection->recv_ring_exhausted_ = true;
+    } else if (cqe->res < 0 && cqe->res != -ECANCELED) {
+      connection->last_error_ = absl::ErrnoToStatus(-cqe->res, "recv failed");
+      notify_reader = true;
+    } else if (cqe->res > 0) {
+      connection->last_error_ =
+          absl::Status(absl::StatusCode::kInternal,
+                       "recv completion missing selected buffer");
+      notify_reader = true;
+    }
   }
 
-  if (has_buffer && cqe->res <= 0) {
+  if (has_buffer && !keep_buffer) {
     RecycleMultishotBuffer(buffer_id);
   }
 
@@ -900,9 +908,7 @@ void IoUringBackend::HandleMultishotRecv(Connection* connection,
     if (connection->inflight_ops_ > 0) {
       connection->inflight_ops_ -= 1;
     }
-    if (use_multishot && !connection->recv_paused_ &&
-        connection->state_ == ConnectionState::kActive &&
-        !connection->closed_ && !connection->closing_ &&
+    if (!closing && use_multishot && !connection->recv_paused_ &&
         !connection->recv_eof_) {
       // Re-arm after the completion batch so terminal receive accounting is
       // settled before another receive is accepted into the submission queue.

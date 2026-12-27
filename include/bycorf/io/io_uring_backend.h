@@ -160,6 +160,8 @@ class IoUringBackend {
   void WakeSelf() noexcept;
 
  private:
+  friend class IoUringBackendTestPeer;
+
   // Backend-owned submission state. Pointees remain caller-owned, just as for
   // an SQE waiting in the real ring. Prepare the entire descriptor before
   // publishing it so queue draining never observes a partially built request.

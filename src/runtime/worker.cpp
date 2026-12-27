@@ -418,14 +418,13 @@ void Worker::RetireConnection(Connection* connection) {
   }
   connection->retired_ = true;
   connection->closing_ = true;
+  DiscardReceivedBuffers(connection);
   connection->state_ =
       connection->recv_armed_ || connection->inflight_ops_ != 0 ||
               connection->read_waiter_ || connection->read_inflight_ ||
-              connection->write_inflight_ ||
-              !connection->received_buffers_.empty()
+              connection->write_inflight_
           ? ConnectionState::kDraining
           : ConnectionState::kRetired;
-  DiscardReceivedBuffers(connection);
   retired_connection_ids_.push_back(connection->id_);
 }
 
@@ -782,6 +781,9 @@ void Worker::ReclaimConnections() {
     }
 
     Connection* connection = it->second.get();
+    if (!connection->received_buffers_.empty()) {
+      DiscardReceivedBuffers(connection);
+    }
     if (!CanReclaim(*connection)) {
       connection->state_ = ConnectionState::kDraining;
       still_retired.push_back(connection_id);
