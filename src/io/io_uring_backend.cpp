@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -858,9 +859,11 @@ void IoUringBackend::HandleMultishotRecv(Connection* connection,
   }
   const bool has_buffer = (cqe->flags & IORING_CQE_F_BUFFER) != 0;
   const bool use_multishot = connection->recv_from_ring_;
-  const bool closing = connection->state_ != ConnectionState::kActive ||
-                       connection->closing_ || connection->closed_ ||
-                       connection->retired_;
+  // The owner worker leaves kActive before processing any late receive.
+  // Keep the redundant lifecycle flags out of the active receive path.
+  const bool closing = connection->state_ != ConnectionState::kActive;
+  assert(closing || (!connection->closing_ && !connection->closed_ &&
+                     !connection->retired_));
   std::uint16_t buffer_id =
       recv_multishot_enabled_ && connection->recv_mode_ == RecvMode::kMultishot
           ? kConnectionBufferId
